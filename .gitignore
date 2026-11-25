@@ -23,3 +23,5 @@ examples/skills/dist/
 
 # 前端构建产物（npm run build 生成，部署前重新构建，不入库）
 frontend/dist/
+# embedding-service 整目录不入库（独立服务，按需单独管理）
+embedding-service/

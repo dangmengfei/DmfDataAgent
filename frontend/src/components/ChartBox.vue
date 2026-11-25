@@ -7,13 +7,17 @@
 
 <script setup>
 import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
-// ECharts 按需引入（tree-shaking）：仅注册 line/bar 图表与所需组件
+// ECharts 按需引入（tree-shaking）：仅注册 line/bar/heatmap 图表与所需组件
 import * as echarts from 'echarts/core'
-import { LineChart, BarChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent } from 'echarts/components'
+import { LineChart, BarChart, HeatmapChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent, VisualMapComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 
-echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, CanvasRenderer])
+echarts.use([
+  LineChart, BarChart, HeatmapChart,
+  GridComponent, TooltipComponent, VisualMapComponent,
+  CanvasRenderer
+])
 
 const props = defineProps({ viz: { type: Object, required: true } })
 const el = ref(null)
@@ -25,6 +29,47 @@ function buildOption(spec){
     if(v == null) return '-'
     const n = Number(v)
     return isFinite(n) ? n.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + (unit ? ' ' + unit : '') : String(v)
+  }
+  // 相关性热力图（2026-11 P3）：data 为 [xIndex, yIndex, r] 三元组
+  if(spec.type === 'heatmap'){
+    const xs = spec.x || []
+    const ys = spec.y || []
+    const points = spec.points || []
+    const values = points.map(p => p[2]).filter(v => typeof v === 'number' && isFinite(v))
+    const min = values.length ? Math.min(...values) : -1
+    const max = values.length ? Math.max(...values) : 1
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        position: 'top', confine: true,
+        formatter: p => {
+          const v = p.data && p.data[2]
+          return `${xs[p.data[0]]} × ${ys[p.data[1]]}<br/>相关系数：<b>${v == null ? '-' : Number(v).toFixed(4)}</b>`
+        }
+      },
+      grid: { left: 96, right: 24, top: 16, bottom: 72, containLabel: false },
+      xAxis: {
+        type: 'category', data: xs, splitArea: { show: true },
+        axisLabel: { color: '#6B7280', fontSize: 10, rotate: xs.length > 6 ? 30 : 0 },
+        axisLine: { lineStyle: { color: '#E4E3DD' } }
+      },
+      yAxis: {
+        type: 'category', data: ys, splitArea: { show: true },
+        axisLabel: { color: '#6B7280', fontSize: 10 },
+        axisLine: { lineStyle: { color: '#E4E3DD' } }
+      },
+      visualMap: {
+        min, max, calculable: true, orient: 'horizontal', left: 'center', bottom: 8,
+        itemWidth: 12, itemHeight: 80,
+        inRange: { color: ['#EA6668', '#F5F5F0', '#52C41A'] },
+        textStyle: { color: '#6B7280', fontSize: 10 }
+      },
+      series: [{
+        name: '相关系数', type: 'heatmap', data: points,
+        label: { show: xs.length * ys.length <= 36, fontSize: 9, color: '#4B5563', formatter: p => (p.data[2] == null ? '' : Number(p.data[2]).toFixed(2)) },
+        emphasis: { itemStyle: { shadowBlur: 6, shadowColor: 'rgba(0,0,0,0.2)' } }
+      }]
+    }
   }
   // 帕累托（2026-11-18 P1）：柱（数值）+ 累计线（右轴 %），附 80% 阈值标记线
   if(spec.type === 'pareto'){

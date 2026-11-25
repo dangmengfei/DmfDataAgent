@@ -233,7 +233,14 @@ export const store = reactive({
       rankScope: 'global'      // 排名范围：global 全局 | group 组内（按时间周期分别排名）
     },
     compile: null,             // { sql, columns, group_columns, metric_columns, models, engine }
-    run: null                  // { columns, rows, sql?, row_count, elapsed_ms, error? }
+    run: null,                 // { columns, rows, sql?, row_count, elapsed_ms, error? }
+    // ---- 分析模型试算（2026-11 P3）：对最近一次查询结果运行分析模型 ----
+    analysisModels: [],        // [{ name, description, input_schema }]（GET /analysis/models）
+    analysisModel: '',         // 当前选中的模型名
+    analysisParams: '{}',      // 模型参数（JSON 文本）
+    analysisResult: null,      // AnalysisResult：{ ok, model, summary, data, insight_lines, warnings, error }
+    analysisLoading: false,
+    analysisError: ''
   }
 })
 
@@ -1306,6 +1313,56 @@ function vizFromNodeTrace(t) {
           }
         ]
       })
+    } else if (d.type === 'forecast' && Array.isArray(d.forecast) && d.forecast.length) {
+      // 预测：历史 + 估算（虚线延伸），title 带「估算」标注
+      const hist = Array.isArray(d.history) ? d.history : []
+      const x = [...hist.map((_, i) => `第${i + 1}期`), ...d.forecast.map((_, i) => `预测${i + 1}`)]
+      const histSeries = [...hist, ...d.forecast.map(() => null)]
+      const fcSeries = [...hist.map((v, i) => (i === hist.length - 1 ? v : null)), ...d.forecast]
+      viz.push({
+        type: 'line',
+        title: `${d.metric} 预测（估算）`,
+        x,
+        series: [
+          { name: '历史', data: histSeries },
+          { name: '估算', data: fcSeries, dashed: true }
+        ]
+      })
+    } else if (d.type === 'funnel' && Array.isArray(d.steps) && d.steps.length) {
+      viz.push({
+        type: 'bar',
+        title: `漏斗转化（末步 ${(d.end_rate * 100).toFixed(1)}%）`,
+        x: d.steps.map((s) => s.step),
+        series: [{ name: d.metric || '规模', data: d.steps.map((s) => s.value) }]
+      })
+    } else if (d.type === 'regression' && Array.isArray(d.factors) && d.factors.length) {
+      // 回归重要性：横向条形图用 bar + 倒序（ECharts 类目轴从下往上）
+      const sorted = [...d.factors].slice(0, 8).reverse()
+      viz.push({
+        type: 'bar',
+        title: `${d.target} 驱动回归（R²=${d.r2}）`,
+        x: sorted.map((f) => f.factor),
+        series: [{ name: '标准化重要性', data: sorted.map((f) => f.importance) }]
+      })
+    } else if (d.type === 'correlation' && d.metrics && d.matrix) {
+      // 相关性热力图（2026-11 P3）：矩阵 -> [xIdx, yIdx, r] 三元组
+      const ms = d.metrics
+      const points = []
+      for (let xi = 0; xi < ms.length; xi++) {
+        for (let yi = 0; yi < ms.length; yi++) {
+          const v = d.matrix[ms[xi]] && d.matrix[ms[xi]][ms[yi]]
+          if (typeof v === 'number' && isFinite(v)) points.push([xi, yi, v])
+        }
+      }
+      if (points.length) {
+        viz.push({
+          type: 'heatmap',
+          title: `指标相关性（${d.method}，n=${d.n}）`,
+          x: ms,
+          y: ms,
+          points
+        })
+      }
     }
   }
   return viz
@@ -1689,6 +1746,57 @@ export async function runSemanticQuery() {
     s.error = e.message || String(e)
   } finally {
     s.loadingRun = false
+  }
+}
+
+/* ---- 分析模型试算（2026-11 P3）：对最近一次查询结果运行指定分析模型 ----
+ * 纯确定性计算（后端 Python 算），前端只传结果集与参数、只展示结论。 */
+export async function loadAnalysisModels() {
+  const s = store.semExp
+  try {
+    const res = await api.fetchAnalysisModels()
+    s.analysisModels = res.models || []
+    if (!s.analysisModel && s.analysisModels.length) {
+      s.analysisModel = s.analysisModels[0].name
+    }
+  } catch (e) {
+    s.analysisError = e.message || String(e)
+  }
+}
+
+export async function runAnalysisTrial() {
+  const s = store.semExp
+  if (!s.run || !s.run.rows || !s.run.rows.length) {
+    s.analysisError = '请先执行一次查询（试算基于查询结果）'
+    return
+  }
+  if (!s.analysisModel) {
+    s.analysisError = '请选择分析模型'
+    return
+  }
+  let params = {}
+  const raw = (s.analysisParams || '').trim()
+  if (raw) {
+    try {
+      params = JSON.parse(raw)
+    } catch (e) {
+      s.analysisError = '参数需为合法 JSON：' + (e.message || e)
+      return
+    }
+  }
+  s.analysisLoading = true
+  s.analysisError = ''
+  s.analysisResult = null
+  try {
+    const res = await api.runAnalysisOnce(s.analysisModel, s.run, params)
+    s.analysisResult = res
+    if (res && res.ok === false) {
+      s.analysisError = res.error || '分析未完成'
+    }
+  } catch (e) {
+    s.analysisError = e.message || String(e)
+  } finally {
+    s.analysisLoading = false
   }
 }
 

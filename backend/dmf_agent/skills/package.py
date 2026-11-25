@@ -51,6 +51,16 @@ _FRONTMATTER_RE = re.compile(r"\A\s*---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n?(.*)\
 _PLACEHOLDER_RE = re.compile(r"\$\{([^}]+)\}")
 
 
+class _SkippedStep:
+    """可选步骤失败被跳过时占位的哨兵：引用它的占位符按「解析失败」处理。"""
+
+    def __repr__(self) -> str:
+        return "<skipped step>"
+
+
+SKIPPED_STEP: Any = _SkippedStep()
+
+
 class SkillParseError(ValueError):
     """Skill 包解析/校验失败（原因面向使用者，中文）。"""
 
@@ -75,9 +85,16 @@ class SkillInput:
 class SkillStep:
     tool: str
     arguments: Dict[str, Any] = field(default_factory=dict)
+    # 可选步骤（2026-11 P3）：失败时**跳过**并继续后续步骤（记 trace error），不中止整包。
+    # 典型用途：知识库召回（RAG 未配置时不应阻断纯计算分析）、辅助渲染脚本。
+    optional: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"tool": self.tool, "arguments": self.arguments}
+        return {
+            "tool": self.tool,
+            "arguments": self.arguments,
+            "optional": self.optional,
+        }
 
 
 @dataclass
@@ -148,7 +165,11 @@ class SkillPackage:
                 if isinstance(item, dict) and item.get("tool"):
                     args = item.get("arguments")
                     out.append(
-                        SkillStep(tool=str(item["tool"]), arguments=args if isinstance(args, dict) else {})
+                        SkillStep(
+                            tool=str(item["tool"]),
+                            arguments=args if isinstance(args, dict) else {},
+                            optional=bool(item.get("optional")),
+                        )
                     )
             return out
 
@@ -235,7 +256,13 @@ def parse_skill_package(text: str, filename: str = "") -> SkillPackage:
         args = item.get("arguments")
         if args is not None and not isinstance(args, dict):
             raise SkillParseError(f"第 {idx + 1} 个 step 的 `arguments` 需为对象")
-        steps.append(SkillStep(tool=str(item["tool"]).strip(), arguments=args or {}))
+        steps.append(
+            SkillStep(
+                tool=str(item["tool"]).strip(),
+                arguments=args or {},
+                optional=bool(item.get("optional")),
+            )
+        )
 
     inputs: List[SkillInput] = []
     raw_inputs = meta.get("inputs")
@@ -362,6 +389,8 @@ def _resolve_expr(
         if idx >= len(step_results):
             return None, False
         cur = step_results[idx]
+        if cur is SKIPPED_STEP:
+            return None, False
         rest = parts[2:]
         if rest and rest[0] == "result":
             rest = rest[1:]

@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 from dmf_agent.analysis import compute_distribution, compute_stats, format_distribution
 from dmf_agent.harness import HarnessContext, HarnessState
 from dmf_agent.skills.package import (
+    SKIPPED_STEP,
     SkillPackage,
     resolve_template,
     unknown_tools,
@@ -152,6 +153,12 @@ class SkillExecutor:
                         "error": str(exc),
                     }
                 )
+                if getattr(step, "optional", False):
+                    # 可选步骤失败 -> 跳过并继续（记 trace error，不中止整包）；
+                    # 该步无结果产出：哨兵使后续 ${steps.N.result} 引用解析失败、占位符原样保留，
+                    # 由下游参数 Schema 校验报错，而不是把 None 静默喂给下一步
+                    step_results.append(SKIPPED_STEP)
+                    continue
                 return {
                     "ok": False,
                     "skill": pkg.name,
@@ -302,7 +309,9 @@ class SkillExecutor:
                     "steps": [
                         {"tool": t["tool"], "summary": t.get("summary", "")} for t in trace
                     ],
-                    "results": [_truncate(r) for r in step_results],
+                    "results": [
+                        None if r is SKIPPED_STEP else _truncate(r) for r in step_results
+                    ],
                 }
                 resp = await llm.ainvoke(
                     [

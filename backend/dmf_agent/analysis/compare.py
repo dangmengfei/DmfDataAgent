@@ -14,6 +14,7 @@ import math
 from typing import Any, Dict, List
 
 from dmf_agent.analysis.base import AnalysisResult, AnalysisModel, register_model
+from dmf_agent.analysis.stats_backend import welch_t_test
 
 # t 分布 95% 双侧临界值的保守近似（自由度不足时略偏宽，不假精确）
 _T_95_SMALL = 2.776  # df=4
@@ -116,11 +117,21 @@ class CompareModel(AnalysisModel):
         ma, mb = _mean(a), _mean(b)
         sa, sb = _std(a), _std(b)
         diff = ma - mb
-        # Welch 标准误 + 保守 t 区间
+        # Welch 标准误
         se = math.sqrt(sa * sa / len(a) + sb * sb / len(b)) or 0.0
-        t_crit = _t_critical(min(len(a), len(b)))
-        half = t_crit * se if se else 0.0
-        significant = bool(se) and abs(diff) > half
+        # P3：scipy 可用 -> 精确 Welch t 检验；未装 -> 保守 t 临界值近似（如实标注）
+        precise = welch_t_test(a, b)
+        if precise is not None:
+            half = (precise["ci_high"] - precise["ci_low"]) / 2
+            significant = precise["significant"]
+            method = "welch-t-exact"
+            p_value = precise["p"]
+        else:
+            t_crit = _t_critical(min(len(a), len(b)))
+            half = t_crit * se if se else 0.0
+            significant = bool(se) and abs(diff) > half
+            method = "welch-t-approximate"
+            p_value = None
         rel = abs(diff) / abs(mb) if mb else None
 
         summary = (
@@ -130,17 +141,19 @@ class CompareModel(AnalysisModel):
             + "。"
         )
         insight_lines = [summary]
+        ci_text = f"区间 [{round(diff - half, 4)}, {round(diff + half, 4)}]"
         if significant:
-            insight_lines.append(
-                f"按 95% 置信区间判断，两组差异显著（区间 [{round(diff - half, 4)}, "
-                f"{round(diff + half, 4)}] 不含 0）。"
-            )
+            insight_lines.append(f"按 95% 置信区间判断，两组差异显著（{ci_text} 不含 0）。")
         else:
-            insight_lines.append(
-                f"按 95% 置信区间判断，两组差异不显著（区间 [{round(diff - half, 4)}, "
-                f"{round(diff + half, 4)}] 含 0），可能是随机波动。"
+            insight_lines.append(f"按 95% 置信区间判断，两组差异不显著（{ci_text} 含 0），可能是随机波动。")
+        warnings: List[str] = []
+        if precise is not None:
+            insight_lines.append(f"Welch t 检验：t={round(precise['t'], 4)}，p={round(p_value, 6)}。")
+        else:
+            warnings.append(
+                "显著性判断为零依赖近似（保守 t 区间，未做精确 p 值检验）；"
+                "安装 scipy extra（pip install -e '.[stats]'）可启用精确 Welch t 检验。"
             )
-        warnings = ["显著性判断为零依赖近似（保守 t 区间），精确 t 检验需启用 scipy extra（P3）。"]
         return AnalysisResult(
             ok=True,
             model=self.name,
@@ -148,6 +161,7 @@ class CompareModel(AnalysisModel):
             data={
                 "type": "compare",
                 "metric": metric,
+                "method": method,
                 "groups": {
                     "a": {"label": label_a, "n": len(a), "mean": round(ma, 4), "std": round(sa, 4)},
                     "b": {"label": label_b, "n": len(b), "mean": round(mb, 4), "std": round(sb, 4)},
@@ -155,6 +169,9 @@ class CompareModel(AnalysisModel):
                 "diff": round(diff, 4),
                 "ci": [round(diff - half, 4), round(diff + half, 4)],
                 "significant": significant,
+                "p_value": p_value,
+                "t_stat": round(precise["t"], 6) if precise else None,
+                "df": round(precise["df"], 4) if precise else None,
             },
             insight_lines=insight_lines,
             warnings=warnings,

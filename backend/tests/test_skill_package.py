@@ -170,6 +170,15 @@ def test_resolve_unresolved_placeholder_kept():
     assert resolve_template("${steps.9.result}", {}, []) == "${steps.9.result}"
 
 
+def test_resolve_reference_to_skipped_optional_step_kept_unresolved():
+    """可选步骤失败被跳过（哨兵）后，引用它的占位符必须原样保留，不能变成 None。"""
+    from dmf_agent.skills.package import SKIPPED_STEP
+
+    results = [SKIPPED_STEP]
+    assert resolve_template("${steps.0.result}", {}, results) == "${steps.0.result}"
+    assert resolve_template("x=${steps.0.result}", {}, results) == "x=${steps.0.result}"
+
+
 def test_resolve_recurses_lists_and_non_strings():
     out = resolve_template([1, "${metric}", {"a": ["${metric}"]}], {"metric": "GMV"}, [])
     assert out == [1, "GMV", {"a": ["GMV"]}]

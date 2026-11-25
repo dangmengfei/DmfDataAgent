@@ -29,13 +29,34 @@ _KEYWORD_RULES: List[Tuple[str, str]] = [
     ("突增", "analysis_anomaly"),
     ("突降", "analysis_anomaly"),
     ("相关", "analysis_correlation"),
+    ("驱动", "analysis_regression"),
+    ("预测", "analysis_forecast"),
+    ("未来", "analysis_forecast"),
     ("二八", "analysis_pareto"),
     ("头部", "analysis_pareto"),
     ("集中", "analysis_pareto"),
+    ("留存", "analysis_cohort"),
+    ("同期群", "analysis_cohort"),
+    ("漏斗", "analysis_funnel"),
+    ("转化率", "analysis_funnel"),
     ("对比", "analysis_compare"),
     ("相比", "analysis_compare"),
     ("分布", "analysis_distribution"),
 ]
+
+
+def keyword_plan_multi(text: str) -> List[str]:
+    """关键词规则选模型（多命中版）：按规则表顺序返回**全部**命中的模型（去重）。
+
+    `keyword_plan`（单命中）保留为兼容入口；LLM 规划（analysis_plan）失败时用本函数
+    兜底，覆盖「趋势+异常」类组合问句。
+    """
+    text = str(text or "")
+    hits: List[str] = []
+    for keyword, model in _KEYWORD_RULES:
+        if keyword in text and model not in hits:
+            hits.append(model)
+    return hits
 
 
 def run_analysis(
@@ -111,3 +132,47 @@ def plan_models_text() -> str:
         if m is not None:
             lines.append(f"- {name}: {m.description}")
     return "\n".join(lines)
+
+
+async def llm_plan(
+    llm: Any, text: str, elements: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """LLM 分析规划（P2，方案 §3.4）：结构化输出 AnalysisPlan（≤3 步，按序执行）。
+
+    模型驱动优先（对齐 FR14）：LLM 失败 / 返回空 steps / 选了未注册模型 -> 返回 None
+    （调用方回落 `keyword_plan_multi` 关键词规则）。参数合法性（列名存在等）由各模型
+    analyze() 自行校验——这里只挡「模型名非法」。
+    """
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    from dmf_agent.agents.prompt_loader import load_prompt
+    from dmf_agent.llm.structured import astructured_invoke
+    from dmf_agent.schemas.agent import AnalysisPlan
+
+    tr = elements.get("time_range") or {}
+    try:
+        plan: AnalysisPlan = await astructured_invoke(
+            llm,
+            AnalysisPlan,
+            [
+                SystemMessage(content=load_prompt("analysis_plan")["system"]),
+                HumanMessage(
+                    content=(
+                        f"用户问题：{text}\n"
+                        f"指标字段：{elements.get('metrics') or []}\n"
+                        f"维度字段：{elements.get('dimensions') or []}\n"
+                        f"时间粒度：[{tr.get('granularity') or 'day'}]\n"
+                        f"可用分析模型清单：\n{plan_models_text()}\n输出："
+                    )
+                ),
+            ],
+        )
+    except Exception as exc:  # noqa: BLE001 - LLM 规划失败回落关键词规则
+        logger.warning("LLM 分析规划失败，回落关键词规则：%s", exc)
+        return None
+    steps = [
+        {"model": s.model, "params": dict(s.params or {})}
+        for s in (plan.steps or [])[:3]
+        if get_model(s.model) is not None  # 非法模型名直接丢弃
+    ]
+    return steps or None

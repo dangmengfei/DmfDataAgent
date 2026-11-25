@@ -75,14 +75,22 @@ def test_export_examples_to_json(tmp_path):
 
 
 async def test_run_suite_mock_accuracy():
+    from dmf_agent.eval.cases import DEFAULT_CASES
     from dmf_agent.eval.runner import run_suite
+    from dmf_agent.semantic import SemanticLayer
+    from fakes import FakeMetricEngine
 
-    report = await run_suite()
-    assert report["total"] == 6
+    # 分析模型用例（expected_models）依赖取数成功：mock 环境用 FakeMetricEngine
+    report = await run_suite(metric_engine=FakeMetricEngine(SemanticLayer()))
+    # 用例数随 DEFAULT_CASES 演进（2026-11-19 起含 3 个分析模型用例，共 9）
+    assert report["total"] == len(DEFAULT_CASES)
     assert report["passed"] == report["total"]
     assert report["accuracy"] == 1.0
     for r in report["results"]:
         assert r.actual_intent == r.case.expected_intent
+    # 分析用例（expected_models 非空）断言 models 断言生效且命中
+    model_cases = [r for r in report["results"] if r.case.expected_models]
+    assert model_cases and all(r.models_ok for r in model_cases)
 
 
 async def test_run_case_pass_and_fail():
@@ -108,4 +116,5 @@ def test_eval_cli_exit_zero():
 
     from dmf_agent.eval.__main__ import main
 
-    assert asyncio.run(main(["--verbose"])) == 0
+    # 分析模型用例依赖取数成功：conftest 环境无 StarRocks，走 --offline（FakeMetricEngine）
+    assert asyncio.run(main(["--verbose", "--offline"])) == 0

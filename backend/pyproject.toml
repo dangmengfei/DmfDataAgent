@@ -49,6 +49,10 @@ rag = ["faiss-cpu>=1.8", "langchain-community>=0.3", "langchain-huggingface>=0.1
 milvus = ["pymilvus[milvus_lite]>=2.4"]
 # 文档加载（PDF 等）
 loaders = ["pypdf>=4.2"]
+# 统计分析加速与精确检验（2026-11 P3）：numpy 加速数值计算，scipy 提供精确 t 分布/检验。
+# **完全可选**：未安装时分析模型工具库自动降级为纯 Python 近似实现（compare 的置信区间
+# 用保守 t 临界值近似，regression 的正规方程仍走自实现高斯消元），行为不降级、只精度不同。
+stats = ["numpy>=1.26", "scipy>=1.11"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",

@@ -225,8 +225,9 @@ def build_default_tool_registry() -> ToolRegistry:
     registry.register(
         "run_analysis",
         "对已有取数结果运行指定分析模型（analysis_trend 趋势 / analysis_anomaly 异动 / "
-        "analysis_correlation 相关 / analysis_pareto 帕累托 / analysis_compare 对比 / "
-        "analysis_stats 统计 / analysis_distribution 分布）",
+        "analysis_correlation 相关 / analysis_regression 回归 / analysis_forecast 预测 / "
+        "analysis_pareto 帕累托 / analysis_compare 对比 / analysis_stats 统计 / "
+        "analysis_distribution 分布 / analysis_cohort 留存 / analysis_funnel 漏斗）",
         input_schema={
             "type": "object",
             "required": ["model", "query_result"],

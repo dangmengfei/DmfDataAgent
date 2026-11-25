@@ -17,7 +17,7 @@ from dmf_agent.analysis.base import (
 )
 from dmf_agent.analysis.distribution import compute_distribution, format_distribution
 from dmf_agent.analysis.stats import compute_stats, describe_data, is_time_column
-from dmf_agent.analysis.tools import keyword_plan, run_analysis, run_analysis_tool
+from dmf_agent.analysis.tools import keyword_plan, keyword_plan_multi, llm_plan, run_analysis, run_analysis_tool
 
 # 模型模块导入即注册（MODEL_REGISTRY 副作用）；新增模型在此追加一行
 from dmf_agent.analysis import basic_models  # noqa: F401  (analysis_stats / analysis_distribution)
@@ -26,6 +26,10 @@ from dmf_agent.analysis import anomaly  # noqa: F401  (analysis_anomaly)
 from dmf_agent.analysis import pareto  # noqa: F401  (analysis_pareto)
 from dmf_agent.analysis import compare  # noqa: F401  (analysis_compare)
 from dmf_agent.analysis import correlation  # noqa: F401  (analysis_correlation)
+from dmf_agent.analysis import regression  # noqa: F401  (analysis_regression)
+from dmf_agent.analysis import forecast  # noqa: F401  (analysis_forecast)
+from dmf_agent.analysis import cohort  # noqa: F401  (analysis_cohort)
+from dmf_agent.analysis import funnel  # noqa: F401  (analysis_funnel)
 
 __all__ = [
     "compute_stats",
@@ -44,4 +48,6 @@ __all__ = [
     "run_analysis",
     "run_analysis_tool",
     "keyword_plan",
+    "keyword_plan_multi",
+    "llm_plan",
 ]

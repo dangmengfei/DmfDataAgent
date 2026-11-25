@@ -115,6 +115,8 @@ class AgentState(TypedDict, total=False):
     # ---- P0-2 合规安全：输入被拦截时直接跳至终态 ----
     security_blocked: bool
     security_block_reason: str
+    # 注意：本轮 OTel tracer 不放在 State 里（运行时对象，会随 debug 流式事件下发），
+    # 改由 dmf_agent.core.round_context 的 ContextVar 传递。
 
 
 def last_human_text(state: AgentState) -> str:

@@ -17,4 +17,9 @@ MIGRATION.md
 .pytest_tmp/
 .claude/
 .workbuddy/
-embedding-service/
+embedding-service/dist/
+# 样例 skill 包打包产物（examples/skills/package.sh 生成，可随时重建）
+examples/skills/dist/
+
+# 前端构建产物（npm run build 生成，部署前重新构建，不入库）
+frontend/dist/

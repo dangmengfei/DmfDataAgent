@@ -42,6 +42,7 @@ from dmf_agent.observability.cost import estimate_cost
 from dmf_agent.observability.token_usage import TokenUsageCallback
 from dmf_agent.schemas.session import MessageData
 from dmf_agent.schemas.trace import TraceData
+from dmf_agent.core.round_context import bind_round_tracer, reset_round_tracer
 from dmf_agent.semantic.scope import bind_scope, reset_scope
 from dmf_agent.services.session_lock import SessionBusy, SessionLock
 
@@ -550,6 +551,9 @@ class ChatService:
             except Exception:  # noqa: BLE001 - 作用域解析失败按全局层继续
                 logger.warning("语义层请求作用域解析失败（按全局层继续）", exc_info=True)
         scope_token = bind_scope(request_scope)
+        # 观测（2026-11-24 P1 收口）：本轮 tracer 经 ContextVar 透传给图节点，供分析模型
+        # （run_analysis）生成独立 `node.run_analysis.<model>` span；不进 State（见 core/round_context）
+        tracer_token = bind_round_tracer(round_tracer)
 
         try:
             async for mode, payload in self._graph.astream(
@@ -714,6 +718,7 @@ class ChatService:
             # 作用域必须复位：异步生成器/任务可能复用同一 context，残留的租户层会让
             # 后续请求取到别的租户的口径 —— 这是数据正确性问题，不是体验问题。
             reset_scope(scope_token)
+            reset_round_tracer(tracer_token)
 
         # 记忆装配信息落入 trace（对应老系统 rewritten_query / is_related_to_history）
         if assembled is not None:

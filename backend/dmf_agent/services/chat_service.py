@@ -330,6 +330,201 @@ class ChatService:
         except SessionBusy:
             yield _busy_event(session_id or "")
 
+    async def _persist_round(
+        self, *, session, user_id, tenant_id, message, intent, skills, mock_mode,
+        rewritten_query, trace, collected, token_cb, saved, full_trace, spans, elapsed_ms,
+    ) -> None:
+        """轮次持久化：span/对话状态/trace 落库、合规留痕与 token 审计（失败仅告警，不阻断）。"""
+        # span 落库（观测主链路）：round_id 取助手消息 id（与 trace_records.round_id 对齐）。
+        # 独立于对话状态快照，未装配 conv_state_repo 时也必须执行；失败仅告警、不影响主链路。
+        if spans and self._span_repo is not None:
+            for item in spans:
+                item.session_id = session.id
+                item.round_id = saved.id
+            try:
+                await self._span_repo.add_many(spans)
+            except Exception as exc:  # noqa: BLE001 - 观测落库失败不影响主链路
+                logger.warning("span 落库失败：%s", exc)
+
+        # P0-6 对话状态快照落库：本轮成功查询后，把已解析实体写回 conversation_states，
+        # 供下一轮注入 context_entities 做确定性指代消解。失败仅告警、不影响回报。
+        if self._conv_state_repo is not None and not trace.get("error"):
+            try:
+                from dmf_agent.services.conversation_state import ConversationStateService
+
+                # 节点产出的字段名是 metrics/dimensions/filters（filters 为条件对象列表），
+                # 对话状态表用 active_* 命名（filters 归一为 {字段: 值} 便于下轮确定性兜底）。
+                qe = collected.get("query_elements") or {}
+                norm_elements: Dict[str, Any] = {
+                    "active_metrics": qe.get("metrics") or [],
+                    "active_dimensions": qe.get("dimensions") or [],
+                    "active_filters": _filters_to_map(qe.get("filters")),
+                    "time_range": qe.get("time_range") or {},
+                    "topic": qe.get("topic") or "",
+                }
+                svc = ConversationStateService(self._conv_state_repo)
+                await svc.snapshot_from(
+                    session_id=session.id,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    intent=intent or "",
+                    query_elements=norm_elements,
+                    query_original=collected.get("query_original") or message,
+                    query_rewritten=collected.get("query_rewritten") or rewritten_query,
+                    confirmation=collected.get("confirmation"),
+                )
+            except Exception as exc:  # noqa: BLE001 - 状态落库失败不影响主链路
+                logger.warning("对话状态快照落库失败（忽略）：%s", exc)
+
+        trace_saved_at = None
+        if self._trace_repo is not None:
+            try:
+                # FR11 成本计价：按本轮实际用量 + 模型单价估算（纯本地计算，失败一律记 0）
+                cost_info = estimate_cost(
+                    _llm_model(self._settings),
+                    token_cb.prompt_tokens,
+                    token_cb.completion_tokens,
+                    settings=self._settings,
+                )
+                saved_record = await self._trace_repo.add(
+                    TraceData(
+                        session_id=session.id,
+                        round_id=saved.id,
+                        intent=intent,
+                        mock_mode=mock_mode,
+                        skills=skills,
+                        elapsed_ms=elapsed_ms,
+                        has_error=bool(trace.get("error")),
+                        prompt_tokens=token_cb.prompt_tokens or None,
+                        completion_tokens=token_cb.completion_tokens or None,
+                        total_tokens=token_cb.total_tokens or None,
+                        user_id=user_id or "",
+                        tenant_id=tenant_id or "",
+                        # mock 轮没有真实 LLM 调用，不记模型（成本亦为 0）
+                        model="" if mock_mode else str(cost_info.get("model") or ""),
+                        cost=float(cost_info.get("cost") or 0.0),
+                        trace=full_trace,
+                    )
+                )
+                # 内存 / SQL 实现 add 后均回写 created_at，复用为留痕文件的 saved_at
+                trace_saved_at = saved_record.created_at
+            except Exception as exc:  # noqa: BLE001 - 观测落库失败不影响主链路
+                logger.warning("trace 落库失败：%s", exc)
+
+        # 合规留痕：每轮 trace 额外落盘到可配置目录（best-effort，失败仅告警不阻断）
+        if self._trace_archiver is not None:
+            try:
+                await self._trace_archiver.save(
+                    session.id, saved.id, full_trace, saved_at=trace_saved_at
+                )
+            except Exception as exc:  # noqa: BLE001 - 留痕落盘失败不影响主链路
+                logger.warning("trace 留痕落盘失败：%s", exc)
+
+        # FR13/P2-6 审计：把本轮 token 消耗并入审计明细（与 data_access 按 round_id 关联）。
+        # 仅真实 LLM 调用（token_cb.total_tokens>0）才记；mock 轮无消耗不记。
+        if self._security is not None and token_cb.total_tokens:
+            try:
+                usage_cost_info = estimate_cost(
+                    _llm_model(self._settings),
+                    token_cb.prompt_tokens,
+                    token_cb.completion_tokens,
+                    settings=self._settings,
+                )
+                await self._security.audit_token_usage(
+                    session_id=session.id,
+                    user_id=user_id or "",
+                    tenant_id=tenant_id or "",
+                    round_id=saved.id,
+                    prompt_tokens=token_cb.prompt_tokens,
+                    completion_tokens=token_cb.completion_tokens,
+                    total_tokens=token_cb.total_tokens,
+                    model=str(usage_cost_info.get("model") or ""),
+                    cost=float(usage_cost_info.get("cost") or 0.0),
+                    intent=intent or "",
+                )
+            except Exception:  # noqa: BLE001 - 审计失败不阻断主链路
+                logger.warning("token 审计写入失败（跳过）", exc_info=True)
+
+
+    async def _finalize_round(
+        self, *, session, user_saved, trace, state, assembled, final_answer, intent,
+        skills, multi_query, mock_mode, rewritten_query, started, token_cb, round_tracer,
+        collected, message, user_id, tenant_id,
+    ) -> tuple:
+        """轮次收尾：记忆/观测回填、助手消息与 trace 落库、留痕与审计。
+
+        返回 (saved, full_trace)：saved 为助手消息记录，full_trace 供终态事件使用。
+        """
+
+        # 记忆装配信息落入 trace（对应老系统 rewritten_query / is_related_to_history）
+        if assembled is not None:
+            trace["rewritten_query"] = assembled.rewritten_query
+            trace["related_to_history"] = assembled.related_to_history
+            trace["history_compressed"] = assembled.compressed
+        # L2 用户偏好同样入 trace：前端可展示"本轮参考了哪些偏好"，便于排查口径偏差
+        if state.get("preferences"):
+            trace["preferences"] = state["preferences"]
+
+        # 观测：OTel root span 收尾（属性写入轮级指标，便于按 trace 回溯）
+        elapsed_ms = round((time.time() - started) * 1000, 1)
+        if round_tracer is not None:
+            round_tracer.end_round(
+                error=bool(trace.get("error")),
+                attributes={
+                    "intent": intent or "",
+                    "mock_mode": mock_mode,
+                    "multi_query": multi_query,
+                    "skills": skills,
+                    "elapsed_ms": elapsed_ms,
+                    "prompt_tokens": token_cb.prompt_tokens,
+                    "completion_tokens": token_cb.completion_tokens,
+                    "total_tokens": token_cb.total_tokens,
+                },
+            )
+        # span 导出（进程内收集，非外部导出）：OTel 元信息回填 trace，供前端展示 trace_id / 节点时间线
+        spans = round_tracer.finish() if round_tracer is not None else []
+        otel_info = otel_meta(round_tracer, spans)
+        if otel_info.get("trace_id"):
+            trace["otel"] = otel_info
+        # 轮级观测指标回填 node_trace：前端「每条对话的观测信息」与历史消息还原共用
+        trace["elapsed_ms"] = elapsed_ms
+        if token_cb.total_tokens:
+            trace["prompt_tokens"] = token_cb.prompt_tokens
+            trace["completion_tokens"] = token_cb.completion_tokens
+            trace["total_tokens"] = token_cb.total_tokens
+
+        full_trace = {
+            **trace,
+            "final_answer": final_answer,
+            "intent": intent,
+            "skills": skills,
+            "multi_query": multi_query,
+            "mock_mode": mock_mode,
+            "elapsed_ms": elapsed_ms,
+            # 本轮 token 消耗（LLM 未接入时为 None），供前端对话内观测信息展示
+            "prompt_tokens": token_cb.prompt_tokens or None,
+            "completion_tokens": token_cb.completion_tokens or None,
+            "total_tokens": token_cb.total_tokens or None,
+        }
+
+        saved = await self._message_repo.add(
+            MessageData(
+                id="",
+                session_id=session.id,
+                role="assistant",
+                content=final_answer,
+                node_trace=trace,
+            )
+        )
+
+        await self._persist_round(
+            session=session, user_id=user_id, tenant_id=tenant_id, message=message,
+            intent=intent, skills=skills, mock_mode=mock_mode, rewritten_query=rewritten_query,
+            trace=trace, collected=collected, token_cb=token_cb, saved=saved,
+            full_trace=full_trace, spans=spans, elapsed_ms=elapsed_ms,
+        )
+        return saved, full_trace
+
     async def _astream_chat_impl(
         self, *, session_id: Optional[str], user_id: str, message: str, tenant_id: str = "",
         user_role: str = "", user_permissions: Optional[list[str]] = None,
@@ -719,177 +914,14 @@ class ChatService:
             # 后续请求取到别的租户的口径 —— 这是数据正确性问题，不是体验问题。
             reset_scope(scope_token)
             reset_round_tracer(tracer_token)
-
-        # 记忆装配信息落入 trace（对应老系统 rewritten_query / is_related_to_history）
-        if assembled is not None:
-            trace["rewritten_query"] = assembled.rewritten_query
-            trace["related_to_history"] = assembled.related_to_history
-            trace["history_compressed"] = assembled.compressed
-        # L2 用户偏好同样入 trace：前端可展示"本轮参考了哪些偏好"，便于排查口径偏差
-        if state.get("preferences"):
-            trace["preferences"] = state["preferences"]
-
-        # 观测：OTel root span 收尾（属性写入轮级指标，便于按 trace 回溯）
-        elapsed_ms = round((time.time() - started) * 1000, 1)
-        if round_tracer is not None:
-            round_tracer.end_round(
-                error=bool(trace.get("error")),
-                attributes={
-                    "intent": intent or "",
-                    "mock_mode": mock_mode,
-                    "multi_query": multi_query,
-                    "skills": skills,
-                    "elapsed_ms": elapsed_ms,
-                    "prompt_tokens": token_cb.prompt_tokens,
-                    "completion_tokens": token_cb.completion_tokens,
-                    "total_tokens": token_cb.total_tokens,
-                },
-            )
-        # span 导出（进程内收集，非外部导出）：OTel 元信息回填 trace，供前端展示 trace_id / 节点时间线
-        spans = round_tracer.finish() if round_tracer is not None else []
-        otel_info = otel_meta(round_tracer, spans)
-        if otel_info.get("trace_id"):
-            trace["otel"] = otel_info
-        # 轮级观测指标回填 node_trace：前端「每条对话的观测信息」与历史消息还原共用
-        trace["elapsed_ms"] = elapsed_ms
-        if token_cb.total_tokens:
-            trace["prompt_tokens"] = token_cb.prompt_tokens
-            trace["completion_tokens"] = token_cb.completion_tokens
-            trace["total_tokens"] = token_cb.total_tokens
-
-        full_trace = {
-            **trace,
-            "final_answer": final_answer,
-            "intent": intent,
-            "skills": skills,
-            "multi_query": multi_query,
-            "mock_mode": mock_mode,
-            "elapsed_ms": elapsed_ms,
-            # 本轮 token 消耗（LLM 未接入时为 None），供前端对话内观测信息展示
-            "prompt_tokens": token_cb.prompt_tokens or None,
-            "completion_tokens": token_cb.completion_tokens or None,
-            "total_tokens": token_cb.total_tokens or None,
-        }
-
-        saved = await self._message_repo.add(
-            MessageData(
-                id="",
-                session_id=session.id,
-                role="assistant",
-                content=final_answer,
-                node_trace=trace,
-            )
+        saved, full_trace = await self._finalize_round(
+            session=session, user_saved=user_saved, trace=trace, state=state, assembled=assembled,
+            final_answer=final_answer, intent=intent, skills=skills, multi_query=multi_query,
+            mock_mode=mock_mode, rewritten_query=rewritten_query, started=started,
+            token_cb=token_cb, round_tracer=round_tracer, collected=collected,
+            message=message, user_id=user_id, tenant_id=tenant_id,
         )
 
-        # span 落库（观测主链路）：round_id 取助手消息 id（与 trace_records.round_id 对齐）。
-        # 独立于对话状态快照，未装配 conv_state_repo 时也必须执行；失败仅告警、不影响主链路。
-        if spans and self._span_repo is not None:
-            for item in spans:
-                item.session_id = session.id
-                item.round_id = saved.id
-            try:
-                await self._span_repo.add_many(spans)
-            except Exception as exc:  # noqa: BLE001 - 观测落库失败不影响主链路
-                logger.warning("span 落库失败：%s", exc)
-
-        # P0-6 对话状态快照落库：本轮成功查询后，把已解析实体写回 conversation_states，
-        # 供下一轮注入 context_entities 做确定性指代消解。失败仅告警、不影响回报。
-        if self._conv_state_repo is not None and not trace.get("error"):
-            try:
-                from dmf_agent.services.conversation_state import ConversationStateService
-
-                # 节点产出的字段名是 metrics/dimensions/filters（filters 为条件对象列表），
-                # 对话状态表用 active_* 命名（filters 归一为 {字段: 值} 便于下轮确定性兜底）。
-                qe = collected.get("query_elements") or {}
-                norm_elements: Dict[str, Any] = {
-                    "active_metrics": qe.get("metrics") or [],
-                    "active_dimensions": qe.get("dimensions") or [],
-                    "active_filters": _filters_to_map(qe.get("filters")),
-                    "time_range": qe.get("time_range") or {},
-                    "topic": qe.get("topic") or "",
-                }
-                svc = ConversationStateService(self._conv_state_repo)
-                await svc.snapshot_from(
-                    session_id=session.id,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    intent=intent or "",
-                    query_elements=norm_elements,
-                    query_original=collected.get("query_original") or message,
-                    query_rewritten=collected.get("query_rewritten") or rewritten_query,
-                    confirmation=collected.get("confirmation"),
-                )
-            except Exception as exc:  # noqa: BLE001 - 状态落库失败不影响主链路
-                logger.warning("对话状态快照落库失败（忽略）：%s", exc)
-
-        trace_saved_at = None
-        if self._trace_repo is not None:
-            try:
-                # FR11 成本计价：按本轮实际用量 + 模型单价估算（纯本地计算，失败一律记 0）
-                cost_info = estimate_cost(
-                    _llm_model(self._settings),
-                    token_cb.prompt_tokens,
-                    token_cb.completion_tokens,
-                    settings=self._settings,
-                )
-                saved_record = await self._trace_repo.add(
-                    TraceData(
-                        session_id=session.id,
-                        round_id=saved.id,
-                        intent=intent,
-                        mock_mode=mock_mode,
-                        skills=skills,
-                        elapsed_ms=elapsed_ms,
-                        has_error=bool(trace.get("error")),
-                        prompt_tokens=token_cb.prompt_tokens or None,
-                        completion_tokens=token_cb.completion_tokens or None,
-                        total_tokens=token_cb.total_tokens or None,
-                        user_id=user_id or "",
-                        tenant_id=tenant_id or "",
-                        # mock 轮没有真实 LLM 调用，不记模型（成本亦为 0）
-                        model="" if mock_mode else str(cost_info.get("model") or ""),
-                        cost=float(cost_info.get("cost") or 0.0),
-                        trace=full_trace,
-                    )
-                )
-                # 内存 / SQL 实现 add 后均回写 created_at，复用为留痕文件的 saved_at
-                trace_saved_at = saved_record.created_at
-            except Exception as exc:  # noqa: BLE001 - 观测落库失败不影响主链路
-                logger.warning("trace 落库失败：%s", exc)
-
-        # 合规留痕：每轮 trace 额外落盘到可配置目录（best-effort，失败仅告警不阻断）
-        if self._trace_archiver is not None:
-            try:
-                await self._trace_archiver.save(
-                    session.id, saved.id, full_trace, saved_at=trace_saved_at
-                )
-            except Exception as exc:  # noqa: BLE001 - 留痕落盘失败不影响主链路
-                logger.warning("trace 留痕落盘失败：%s", exc)
-
-        # FR13/P2-6 审计：把本轮 token 消耗并入审计明细（与 data_access 按 round_id 关联）。
-        # 仅真实 LLM 调用（token_cb.total_tokens>0）才记；mock 轮无消耗不记。
-        if self._security is not None and token_cb.total_tokens:
-            try:
-                usage_cost_info = estimate_cost(
-                    _llm_model(self._settings),
-                    token_cb.prompt_tokens,
-                    token_cb.completion_tokens,
-                    settings=self._settings,
-                )
-                await self._security.audit_token_usage(
-                    session_id=session.id,
-                    user_id=user_id or "",
-                    tenant_id=tenant_id or "",
-                    round_id=saved.id,
-                    prompt_tokens=token_cb.prompt_tokens,
-                    completion_tokens=token_cb.completion_tokens,
-                    total_tokens=token_cb.total_tokens,
-                    model=str(usage_cost_info.get("model") or ""),
-                    cost=float(usage_cost_info.get("cost") or 0.0),
-                    intent=intent or "",
-                )
-            except Exception:  # noqa: BLE001 - 审计失败不阻断主链路
-                logger.warning("token 审计写入失败（跳过）", exc_info=True)
 
         yield {
             "type": "final",

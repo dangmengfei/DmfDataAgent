@@ -87,6 +87,89 @@ async def _learn_preferences(db, session_id: str, msg) -> List[str]:
 
 
 @router.post("")
+async def _handle_like(db, req: "FeedbackRequest", msg, session_id: str,
+                       question: str, answer: str, intent: Optional[str]) -> dict:
+    """点赞：撤踩、入 few-shot、沉淀 L3/L2，返回响应体。"""
+    # 切换反馈：此前点过踩则先撤 bad-case，保证一消息仅一种状态
+    await db.bad_case_repo.delete_by_message(req.message_id)
+    saved = await db.few_shot_repo.add(
+        FewShotData(
+            id=0,
+            session_id=session_id,
+            message_id=req.message_id,
+            intent=intent,
+            category="intention",
+            question=question,
+            answer=answer,
+            score=1,
+            # 标记来源：与「Few-Shot 管理」页手工录入的样本（manual）区分展示
+            source="like",
+            status="active",
+        )
+    )
+    # 同步沉淀 L3 领域知识（已验证样本视图）：type=few_shot / status=approved，
+    # 意图识别阶段与 few-shot 库合并做 BM25 召回注入 prompt。
+    try:
+        await db.domain_memory_repo.add(
+            DomainMemoryData(
+                id=0,
+                domain="metric_query",
+                type="few_shot",
+                question=question,
+                answer=answer,
+                intent=intent,
+                weight=1.0,
+                status="approved",
+                created_by=session_id,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - L3 沉淀失败不影响点赞主流程
+        logger.warning("点赞沉淀 L3 失败（跳过）：%s", exc)
+    # 同步沉淀 L2 用户偏好：点赞=认可本轮口径，把该轮的粒度 / 常用维度记为
+    # source='inferred'（confidence 0.6，管理面可改可删；用户显式设置会覆盖它）。
+    learned = await _learn_preferences(db, session_id, msg)
+    logger.info("点赞入库 few-shot：message_id=%s intent=%s", req.message_id, intent)
+    return {
+        "ok": True,
+        "type": "like",
+        "message_id": req.message_id,
+        "example_id": saved.id,
+        "learned_preferences": learned,
+    }
+
+
+
+async def _handle_dislike(db, req: "FeedbackRequest", msg, session_id: str,
+                          question: str, answer: str, intent: Optional[str]) -> dict:
+    """点踩：撤赞（含 L3 副本清理）、入 bad-case，返回响应体。"""
+    # 切换反馈：此前点过赞则先撤 few-shot 与其 L3 副本，保证一消息仅一种状态
+    if await db.few_shot_repo.delete_by_message(req.message_id):
+        for item in await db.domain_memory_repo.list_all():
+            if item.type == "few_shot" and item.question == question and item.answer == answer:
+                try:
+                    await db.domain_memory_repo.delete(item.id)
+                except Exception as exc:  # noqa: BLE001 - L3 清理失败不影响点踩主流程
+                    logger.warning("切换反馈清理 L3 副本失败（跳过）：%s", exc)
+    saved = await db.bad_case_repo.add(
+        BadCaseData(
+            id=0,
+            session_id=session_id,
+            message_id=req.message_id,
+            intent=intent,
+            question=question,
+            answer=answer,
+            reason=req.reason,
+        )
+    )
+    logger.info("点踩入库 bad-case：message_id=%s intent=%s", req.message_id, intent)
+    return {
+        "ok": True,
+        "type": "dislike",
+        "message_id": req.message_id,
+        "case_id": saved.id,
+    }
+
+
 async def submit_feedback(
     req: FeedbackRequest,
     runtime: AppRuntime = Depends(get_runtime),
@@ -126,81 +209,9 @@ async def submit_feedback(
         intent = (msg.node_trace or {}).get("intent")
 
     if req.type == "like":
-        # 切换反馈：此前点过踩则先撤 bad-case，保证一消息仅一种状态
-        await db.bad_case_repo.delete_by_message(req.message_id)
-        saved = await db.few_shot_repo.add(
-            FewShotData(
-                id=0,
-                session_id=session_id,
-                message_id=req.message_id,
-                intent=intent,
-                category="intention",
-                question=question,
-                answer=answer,
-                score=1,
-                # 标记来源：与「Few-Shot 管理」页手工录入的样本（manual）区分展示
-                source="like",
-                status="active",
-            )
-        )
-        # 同步沉淀 L3 领域知识（已验证样本视图）：type=few_shot / status=approved，
-        # 意图识别阶段与 few-shot 库合并做 BM25 召回注入 prompt。
-        try:
-            await db.domain_memory_repo.add(
-                DomainMemoryData(
-                    id=0,
-                    domain="metric_query",
-                    type="few_shot",
-                    question=question,
-                    answer=answer,
-                    intent=intent,
-                    weight=1.0,
-                    status="approved",
-                    created_by=session_id,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001 - L3 沉淀失败不影响点赞主流程
-            logger.warning("点赞沉淀 L3 失败（跳过）：%s", exc)
-        # 同步沉淀 L2 用户偏好：点赞=认可本轮口径，把该轮的粒度 / 常用维度记为
-        # source='inferred'（confidence 0.6，管理面可改可删；用户显式设置会覆盖它）。
-        learned = await _learn_preferences(db, session_id, msg)
-        logger.info("点赞入库 few-shot：message_id=%s intent=%s", req.message_id, intent)
-        return {
-            "ok": True,
-            "type": "like",
-            "message_id": req.message_id,
-            "example_id": saved.id,
-            "learned_preferences": learned,
-        }
+        return await _handle_like(db, req, msg, session_id, question, answer, intent)
 
-    # 切换反馈：此前点过赞则先撤 few-shot 与其 L3 副本，保证一消息仅一种状态
-    if await db.few_shot_repo.delete_by_message(req.message_id):
-        for item in await db.domain_memory_repo.list_all():
-            if item.type == "few_shot" and item.question == question and item.answer == answer:
-                try:
-                    await db.domain_memory_repo.delete(item.id)
-                except Exception as exc:  # noqa: BLE001 - L3 清理失败不影响点踩主流程
-                    logger.warning("切换反馈清理 L3 副本失败（跳过）：%s", exc)
-    saved = await db.bad_case_repo.add(
-        BadCaseData(
-            id=0,
-            session_id=session_id,
-            message_id=req.message_id,
-            intent=intent,
-            question=question,
-            answer=answer,
-            reason=req.reason,
-        )
-    )
-    logger.info("点踩入库 bad-case：message_id=%s intent=%s", req.message_id, intent)
-    return {
-        "ok": True,
-        "type": "dislike",
-        "message_id": req.message_id,
-        "case_id": saved.id,
-    }
-
-
+    return await _handle_dislike(db, req, msg, session_id, question, answer, intent)
 @router.get("/status", response_model=FeedbackStatusResponse)
 async def feedback_status(
     message_ids: str = Query(..., description="逗号分隔的消息 id 列表"),

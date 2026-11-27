@@ -206,52 +206,12 @@ class MetricFlowSqlCompiler:
 
     # ---------------- 入口 ----------------
 
-    def compile(
-        self,
-        query: MetricQuery,
-        row_scopes: Optional[Dict[str, Set[str]]] = None,
-    ) -> CompiledQuery:
-        metrics = self._resolve_metrics(query)
-        if not metrics:
-            raise CompileError("查询缺少指标，无法编译")
-
-        models = self._involved_models(metrics)
-        keys = self._build_group_keys(query, models)
-        measure_cols = self._build_measure_cols(query, metrics)
-        agg_by_metric: Dict[str, Dict[str, Any]] = {}
-        for metric in metrics:
-            mapping: Dict[str, Any] = {}
-            for measure_name, agg, ts in self._metric_measures(metric, query):
-                mapping[measure_name] = {
-                    "agg": agg,
-                    "ts": ts is not None,
-                    "ts_outer": (ts["outer"] if ts else None),
-                }
-            agg_by_metric[metric.name] = mapping
-        join_type = (self.settings.join_type or "full").lower()
-
-        # FR1：同环比可并存（同比 + 环比）-> 每个类型一个对比期 CTE 组（p / p2 / …）
-        pop_types = self._query_pop_types(query) if query.period_comparison else []
-        prev_prefixes = list(_PERIOD_PREFIXES[: len(pop_types)])
-        multi_pop = len(pop_types) > 1
-
-        groups: List[Tuple[str, Optional[Dict[str, int]]]] = [("c", None)]
-        if query.period_comparison:
-            for idx, pop_type in enumerate(pop_types):
-                delta, prev_window = self._period_window_for(pop_type, query)
-                if prev_window is None:
-                    raise CompileError("同环比查询需要明确的时间范围（start / end）")
-                groups.append((prev_prefixes[idx], delta))
-
-        ctes: List[str] = []
-        joined_names: Dict[str, str] = {}
-        for prefix, delta in groups:
-            model_ctes, joined = self._build_group_ctes(
-                prefix, delta, query, keys, measure_cols, models, join_type, row_scopes
-            )
-            ctes.extend(model_ctes)
-            joined_names[prefix] = joined
-
+    def _build_select_items(
+        self, query, keys, metrics, measure_cols, agg_by_metric,
+        prev_prefixes, pop_types, multi_pop: bool,
+    ) -> tuple:
+        """final 层的 select 项：分组列（同环比 COALESCE）+ 指标列 + 对比期列。
+        返回 (select_items, columns, period_cols)。"""
         columns: List[str] = [k.alias for k in keys]
         select_items: List[str] = []
         for key in keys:
@@ -283,6 +243,63 @@ class MetricFlowSqlCompiler:
                 )
                 columns.append(prev_alias)
                 period_cols.append(prev_alias)
+
+        return select_items, columns, period_cols
+
+    def _build_agg_by_metric(self, query: MetricQuery, metrics) -> Dict[str, Dict[str, Any]]:
+        """逐指标的度量聚合映射：agg / 是否两阶段 / 两阶段外层聚合。"""
+        agg_by_metric: Dict[str, Dict[str, Any]] = {}
+        for metric in metrics:
+            mapping: Dict[str, Any] = {}
+            for measure_name, agg, ts in self._metric_measures(metric, query):
+                mapping[measure_name] = {
+                    "agg": agg,
+                    "ts": ts is not None,
+                    "ts_outer": (ts["outer"] if ts else None),
+                }
+            agg_by_metric[metric.name] = mapping
+        return agg_by_metric
+
+    def compile(
+        self,
+        query: MetricQuery,
+        row_scopes: Optional[Dict[str, Set[str]]] = None,
+    ) -> CompiledQuery:
+        metrics = self._resolve_metrics(query)
+        if not metrics:
+            raise CompileError("查询缺少指标，无法编译")
+
+        models = self._involved_models(metrics)
+        keys = self._build_group_keys(query, models)
+        measure_cols = self._build_measure_cols(query, metrics)
+        agg_by_metric = self._build_agg_by_metric(query, metrics)
+        join_type = (self.settings.join_type or "full").lower()
+
+        # FR1：同环比可并存（同比 + 环比）-> 每个类型一个对比期 CTE 组（p / p2 / …）
+        pop_types = self._query_pop_types(query) if query.period_comparison else []
+        prev_prefixes = list(_PERIOD_PREFIXES[: len(pop_types)])
+        multi_pop = len(pop_types) > 1
+
+        groups: List[Tuple[str, Optional[Dict[str, int]]]] = [("c", None)]
+        if query.period_comparison:
+            for idx, pop_type in enumerate(pop_types):
+                delta, prev_window = self._period_window_for(pop_type, query)
+                if prev_window is None:
+                    raise CompileError("同环比查询需要明确的时间范围（start / end）")
+                groups.append((prev_prefixes[idx], delta))
+
+        ctes: List[str] = []
+        joined_names: Dict[str, str] = {}
+        for prefix, delta in groups:
+            model_ctes, joined = self._build_group_ctes(
+                prefix, delta, query, keys, measure_cols, models, join_type, row_scopes
+            )
+            ctes.extend(model_ctes)
+            joined_names[prefix] = joined
+
+        select_items, columns, period_cols = self._build_select_items(
+            query, keys, metrics, measure_cols, agg_by_metric, prev_prefixes, pop_types, multi_pop
+        )
 
         ctes.append(
             "final AS (\n    SELECT\n      "
@@ -662,6 +679,60 @@ class MetricFlowSqlCompiler:
         cte += "\n  )"
         return cte
 
+    def _two_stage_outer_items(self, cols: Sequence[_MeasureCol], model: SemanticModel) -> List[str]:
+        """外层聚合项：两阶段 -> 外层 agg（含 last/first 时间相对聚合）；单阶段 sum -> 重 sum。"""
+        # 外层：两阶段 -> 外层 agg；单阶段 sum -> 重 sum（= 目标粒度总量）
+        outer_items: List[str] = []
+        for c in cols:
+            src = f"sub.{self._q(c.alias + '__day')}"
+            if c.two_stage:
+                outer = (c.two_stage_outer or "avg").lower()
+                # 时间相对聚合（last/first）：取目标粒度内「最后/最初一天」的日内聚合值
+                # —— 即"月末时点值/期初值"。依赖日内子查询的 __day 时间桶作取值依据。
+                if outer in ("last", "first"):
+                    td = model.time_dimension()
+                    if td is None:
+                        raise CompileError(
+                            f"两阶段 outer={outer} 需要语义模型"
+                            f"[{model.name}] 提供时间维度（measure={c.measure.name}）"
+                        )
+                    tcol = f"sub.{self._q('__day')}"
+                    outer_items.append(
+                        f"{self._dialect.arg_value(outer, src, tcol)} AS {self._q(c.alias)}"
+                    )
+                else:
+                    outer_items.append(
+                        f"{(c.two_stage_outer or 'avg').upper()}({src}) AS {self._q(c.alias)}"
+                    )
+            else:
+                outer_items.append(f"{MEASURE_AGGS[c.agg].format(e=src)} AS {self._q(c.alias)}")
+
+        return outer_items
+
+    def _two_stage_group_keys(self, keys: Sequence[_GroupKey], model: SemanticModel, granularity: str) -> tuple:
+        """两阶段 CTE 的分组键：内层列/分组表达式 + 外层列/分组表达式。
+        返回 (cat_items, cat_group_sub, outer_group_keys, outer_group_exprs, outer_time)。"""
+        cat_items: List[str] = []
+        cat_group_sub: List[str] = []
+        outer_group_keys: List[str] = []
+        outer_group_exprs: List[str] = []
+        has_time = any(k.kind == "time" for k in keys)
+        if has_time:
+            outer_time = self._dialect.date_trunc(granularity, f"sub.{self._q('__day')}")
+        else:
+            outer_time = None
+        for key in keys:
+            if key.kind == "time":
+                continue
+            ce = f"t.{key.exprs[model.name]}"
+            cat_items.append(f"{ce} AS {self._q(key.alias)}")
+            cat_group_sub.append(ce)
+            outer_group_keys.append(f"sub.{self._q(key.alias)} AS {self._q(key.alias)}")
+            # GROUP BY 只能放纯表达式（MySQL 不接受 `expr AS alias` 形式；SELECT 才带 AS）
+            outer_group_exprs.append(f"sub.{self._q(key.alias)}")
+
+        return cat_items, cat_group_sub, outer_group_keys, outer_group_exprs, outer_time
+
     def _two_stage_model_cte(
         self,
         name: str,
@@ -702,54 +773,15 @@ class MetricFlowSqlCompiler:
             day_base = self._dialect.shift_time(day_base, delta)
         day_time = self._dialect.day_trunc(day_base)
 
-        cat_items: List[str] = []
-        cat_group_sub: List[str] = []
-        outer_group_keys: List[str] = []
-        outer_group_exprs: List[str] = []
-        has_time = any(k.kind == "time" for k in keys)
-        if has_time:
-            outer_time = self._dialect.date_trunc(granularity, f"sub.{self._q('__day')}")
-        else:
-            outer_time = None
-        for key in keys:
-            if key.kind == "time":
-                continue
-            ce = f"t.{key.exprs[model.name]}"
-            cat_items.append(f"{ce} AS {self._q(key.alias)}")
-            cat_group_sub.append(ce)
-            outer_group_keys.append(f"sub.{self._q(key.alias)} AS {self._q(key.alias)}")
-            # GROUP BY 只能放纯表达式（MySQL 不接受 `expr AS alias` 形式；SELECT 才带 AS）
-            outer_group_exprs.append(f"sub.{self._q(key.alias)}")
+        cat_items, cat_group_sub, outer_group_keys, outer_group_exprs, outer_time = (
+            self._two_stage_group_keys(keys, model, granularity)
+        )
 
         # 内层：全部 sum（已校验），列别名加 __day 后缀
         inner_items = [
             f"SUM(t.{c.measure.expr}) AS {self._q(c.alias + '__day')}" for c in cols
         ]
-        # 外层：两阶段 -> 外层 agg；单阶段 sum -> 重 sum（= 目标粒度总量）
-        outer_items: List[str] = []
-        for c in cols:
-            src = f"sub.{self._q(c.alias + '__day')}"
-            if c.two_stage:
-                outer = (c.two_stage_outer or "avg").lower()
-                # 时间相对聚合（last/first）：取目标粒度内「最后/最初一天」的日内聚合值
-                # —— 即"月末时点值/期初值"。依赖日内子查询的 __day 时间桶作取值依据。
-                if outer in ("last", "first"):
-                    td = model.time_dimension()
-                    if td is None:
-                        raise CompileError(
-                            f"两阶段 outer={outer} 需要语义模型"
-                            f"[{model.name}] 提供时间维度（measure={c.measure.name}）"
-                        )
-                    tcol = f"sub.{self._q('__day')}"
-                    outer_items.append(
-                        f"{self._dialect.arg_value(outer, src, tcol)} AS {self._q(c.alias)}"
-                    )
-                else:
-                    outer_items.append(
-                        f"{(c.two_stage_outer or 'avg').upper()}({src}) AS {self._q(c.alias)}"
-                    )
-            else:
-                outer_items.append(f"{MEASURE_AGGS[c.agg].format(e=src)} AS {self._q(c.alias)}")
+        outer_items = self._two_stage_outer_items(cols, model)
 
         # 内层 WHERE（对 t）
         where_parts: List[str] = []

@@ -422,29 +422,59 @@ class SemanticManifest:
                     problems.append(f"measure[{measure.name}] 缺 expr")
         return problems
 
-    def reference_problems(self) -> List[str]:
-        """引用完整性校验（指标 -> measure/指标 的引用链）。"""
-        problems: List[str] = []
-        for metric in self.metrics:
-            if metric.two_stage is not None:
-                if metric.type != "simple":
+    @staticmethod
+    def _two_stage_problems(metric: "Metric", problems: List[str]) -> None:
+        """two_stage 双段聚合声明校验（仅 simple 类型允许，聚合函数须受支持）。"""
+        if metric.two_stage is not None:
+            if metric.type != "simple":
+                problems.append(
+                    f"metric[{metric.name}] two_stage 仅支持 simple 类型指标（当前 {metric.type}）"
+                )
+            else:
+                ts = metric.two_stage or {}
+                inner = ts.get("inner")
+                outer = ts.get("outer")
+                if inner is not None and inner not in SUPPORTED_AGGS:
                     problems.append(
-                        f"metric[{metric.name}] two_stage 仅支持 simple 类型指标（当前 {metric.type}）"
+                        f"metric[{metric.name}] two_stage.inner 聚合不支持：{inner}"
+                        f"（支持 {'/'.join(sorted(SUPPORTED_AGGS))}）"
                     )
-                else:
-                    ts = metric.two_stage or {}
-                    inner = ts.get("inner")
-                    outer = ts.get("outer")
-                    if inner is not None and inner not in SUPPORTED_AGGS:
+                if outer is not None and outer not in SUPPORTED_AGGS:
+                    problems.append(
+                        f"metric[{metric.name}] two_stage.outer 聚合不支持：{outer}"
+                        f"（支持 {'/'.join(sorted(SUPPORTED_AGGS))}）"
+                    )
+
+    def _factors_problems(self, metric: "Metric", problems: List[str]) -> None:
+        """P3 因子归因声明校验：expr 与 factors 必须同时声明，因子引用须存在。"""
+        if metric.factors:
+            factor_names = metric.factors.get("factors") or {}
+            expr = str(metric.factors.get("expr") or "")
+            if not factor_names or not expr:
+                problems.append(
+                    f"metric[{metric.name}] factors 需同时声明 expr 与 factors"
+                )
+            else:
+                import re as _re
+
+                used = set(_re.findall(r"[A-Za-z_一-鿿][\w一-鿿]*", expr))
+                undeclared = used - set(factor_names)
+                if undeclared:
+                    problems.append(
+                        f"metric[{metric.name}] factors.expr 使用了未声明的因子："
+                        f"{sorted(undeclared)}（factors 键：{sorted(factor_names)}）"
+                    )
+                for fkey, ref in factor_names.items():
+                    if ref not in self._metric_by_name and ref not in self._measure_owner:
                         problems.append(
-                            f"metric[{metric.name}] two_stage.inner 聚合不支持：{inner}"
-                            f"（支持 {'/'.join(sorted(SUPPORTED_AGGS))}）"
+                            f"metric[{metric.name}] 的因子[{fkey}]【{ref}】未定义"
+                            "（须为已收录指标或 measure）"
                         )
-                    if outer is not None and outer not in SUPPORTED_AGGS:
-                        problems.append(
-                            f"metric[{metric.name}] two_stage.outer 聚合不支持：{outer}"
-                            f"（支持 {'/'.join(sorted(SUPPORTED_AGGS))}）"
-                        )
+
+    def _metric_reference_problems(self, problems: List[str]) -> None:
+        """逐指标引用校验：two_stage / 类型引用 / P3 因子声明（结果追加到 problems）。"""
+        for metric in self.metrics:
+            self._two_stage_problems(metric, problems)
             if metric.type not in METRIC_TYPES:
                 problems.append(f"metric[{metric.name}] 类型不支持：{metric.type}")
                 continue
@@ -471,29 +501,12 @@ class SemanticManifest:
                     if ref not in self._metric_by_name:
                         problems.append(f"metric[{metric.name}] 引用了不存在的指标：{ref}")
             # P3 因子归因：factors 声明校验（可选能力，配错即报出，不静默吞）
-            if metric.factors:
-                factor_names = metric.factors.get("factors") or {}
-                expr = str(metric.factors.get("expr") or "")
-                if not factor_names or not expr:
-                    problems.append(
-                        f"metric[{metric.name}] factors 需同时声明 expr 与 factors"
-                    )
-                else:
-                    import re as _re
+            self._factors_problems(metric, problems)
 
-                    used = set(_re.findall(r"[A-Za-z_一-鿿][\w一-鿿]*", expr))
-                    undeclared = used - set(factor_names)
-                    if undeclared:
-                        problems.append(
-                            f"metric[{metric.name}] factors.expr 使用了未声明的因子："
-                            f"{sorted(undeclared)}（factors 键：{sorted(factor_names)}）"
-                        )
-                    for fkey, ref in factor_names.items():
-                        if ref not in self._metric_by_name and ref not in self._measure_owner:
-                            problems.append(
-                                f"metric[{metric.name}] 的因子[{fkey}]【{ref}】未定义"
-                                "（须为已收录指标或 measure）"
-                            )
+    def reference_problems(self) -> List[str]:
+        """引用完整性校验（指标 -> measure/指标 的引用链）。"""
+        problems: List[str] = []
+        self._metric_reference_problems(problems)
         # P3 指标树：节点引用校验（树为空跳过；引用不存在指标即报出）
         for edge in self.metrics_tree:
             for role in ("parent", "child"):

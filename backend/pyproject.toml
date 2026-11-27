@@ -81,20 +81,4 @@ max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
 # C901 存量基线（max-complexity=15 的真实超标函数，由 ruff 输出生成；重构后删除对应行）
-"dmf_agent/agents/metric_agent/nodes/analyze_data.py" = ["C901"]  # build_analyze_data_node 25; analyze_data 24
-"dmf_agent/agents/metric_agent/nodes/diagnose_parts/drill.py" = ["C901"]  # _drilldown 20
-"dmf_agent/agents/metric_agent/nodes/diagnose_parts/fetch.py" = ["C901"]  # _fetch_diagnosis_data 17
-"dmf_agent/agents/metric_agent/nodes/execute_query.py" = ["C901"]  # build_execute_query_node 20; execute_query 19
-"dmf_agent/agents/metric_agent/nodes/synthesize_answer.py" = ["C901"]  # _build_context 62; _template_answer 38
-"dmf_agent/analysis/pareto.py" = ["C901"]  # analyze 18
-"dmf_agent/api/app.py" = ["C901"]  # lifespan 23
-"dmf_agent/api/routers/feedback.py" = ["C901"]  # submit_feedback 16
-"dmf_agent/recall/ac_matcher.py" = ["C901"]  # max_match_words 17
-"dmf_agent/semantic/compiler.py" = ["C901"]  # compile 21; _two_stage_model_cte 20
-"dmf_agent/semantic/engine.py" = ["C901"]  # build_caliber 16; caliber_lines 17
-"dmf_agent/semantic/governance.py" = ["C901"]  # validate_metric_definition 45
-"dmf_agent/semantic/manifest.py" = ["C901"]  # reference_problems 30
-"dmf_agent/services/chat_service.py" = ["C901"]  # _astream_chat_impl 76
-"dmf_agent/skills/archive.py" = ["C901"]  # extract_skill_zip 16
-"dmf_agent/skills/executor.py" = ["C901"]  # _dispatch 18
-"dmf_agent/skills/package.py" = ["C901"]  # parse_skill_package 16
+"dmf_agent/services/chat_service.py" = ["C901"]  # _astream_chat_impl 60（流式生成器，见注释）

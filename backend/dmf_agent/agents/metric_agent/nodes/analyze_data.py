@@ -211,6 +211,116 @@ def _run_analysis_with_span(
                 logger.warning("分析模型 span 收尾失败，已忽略：%s", exc)
 
 
+async def _secondary_analysis(
+    state: AgentState, deps: AgentDeps, user_text: str, elements: dict, dsl: dict,
+) -> tuple:
+    """二次分析：判断 -> 生成配置 -> 二次取数（聚合/排名/占比/指标过滤）。
+    返回 (advanced, advanced_result)；不需要二次分析时为 (None, None)。"""
+    # 二次分析：判断 -> 生成配置 -> 二次取数（聚合/排名/占比/指标过滤）
+    advanced: Optional[Dict[str, Any]] = None
+    advanced_result: Optional[Dict[str, Any]] = None
+    if _needs_secondary_analysis(state):
+        advanced = await _generate_advanced_analysis(user_text, elements, deps)
+        if advanced.get("metric_result") and deps.metric_engine is not None:
+            dsl2 = {**dsl, "advanced": advanced}
+            try:
+                advanced_result = await deps.metric_engine.query(dsl2)
+            except Exception as exc:  # noqa: BLE001 - 二次取数失败降级用基础结果
+                logger.warning("二次取数失败，改用基础取数结果：%s", exc)
+                advanced_result = None
+        logger.info("二次分析配置：%s", advanced)
+
+    return advanced, advanced_result
+
+
+async def _run_analysis_plans(
+    state: AgentState, deps: AgentDeps, user_text: str, elements: dict, dsl: dict,
+    query_result: dict, advanced_result, llm,
+) -> List[Dict[str, Any]]:
+    """分析模型规划与执行：LLM 结构化规划优先、回落关键词；逐步执行并返回 results。"""
+    from dmf_agent.analysis.tools import keyword_plan_multi, llm_plan
+
+    asettings = deps.settings.analysis
+    planned: List[Dict[str, Any]] = []
+    plan_source = "keyword"
+    if asettings.model_driven and llm is not None:
+        llm_steps = await llm_plan(llm, user_text, elements)
+        if llm_steps:
+            planned = llm_steps
+            plan_source = "llm"
+    if not planned:
+        planned = [{"model": m, "params": {}} for m in keyword_plan_multi(user_text)]
+    planned = planned[: max(0, asettings.max_steps)]
+    results: List[Dict[str, Any]] = []
+    if planned:
+        metrics_names = elements.get("metrics") or []
+        for step in planned:
+            model_name = str(step.get("model") or "")
+            params = dict(step.get("params") or {})
+            if metrics_names and not params.get("metric") and model_name not in (
+                "analysis_stats", "analysis_cohort", "analysis_funnel",
+            ):
+                # 模型未指定目标列时默认取首个指标（与要素抽取对齐）
+                params.setdefault("metric", metrics_names[0])
+            # 分析补取数（P2，方案 §3.5）：步 params 带 dsl_patch（对原 DSL 增量
+            # 修改，如加维度/换过滤）时先补查再分析——走 harness 白名单工具
+            # `diagnose_fetch`（与归因补查同一工具：dsl 是参数而非硬编码语义），
+            # 预算计入 harness 计数；补查失败降级用已有数据并在 warnings 说明。
+            step_src = query_result if model_name == "analysis_distribution" else (advanced_result or query_result)
+            dsl_patch = params.pop("dsl_patch", None)
+            patch_warnings: List[str] = []
+            if isinstance(dsl_patch, dict) and dsl_patch:
+                base_dsl = dict(dsl or {})
+                base_dsl.update(dsl_patch)
+                engine = deps.metric_engine
+                if engine is not None:
+                    try:
+                        from dmf_agent.harness import HarnessContext, HarnessState
+
+                        hs_raw = state.get("harness_state") or {}
+                        hstate = HarnessState(
+                            rounds=hs_raw.get("rounds", 0),
+                            tool_calls=hs_raw.get("tool_calls", 0),
+                            tokens_used=hs_raw.get("tokens_used", 0),
+                        )
+                        hctx = HarnessContext(
+                            session_id=state.get("session_id") or "",
+                            user_id=state.get("user_id") or "",
+                            tenant_id=state.get("tenant_id") or "",
+                            round_id=state.get("round_id") or "",
+                            user_permissions=list(state.get("user_permissions") or []),
+                        )
+
+                        async def _fetch():
+                            return await engine.query(base_dsl)
+
+                        harness = getattr(deps, "harness", None)
+                        if harness is not None:
+                            fetched = await harness.invoke(
+                                "diagnose_fetch", {"dsl": base_dsl}, hctx, hstate, _fetch
+                            )
+                        else:
+                            fetched = await _fetch()
+                        if fetched.get("rows") and fetched.get("columns"):
+                            step_src = fetched
+                            # 补查计数回写（与 execute_query 同口径）
+                            state["harness_state"] = hstate.snapshot()
+                        else:
+                            patch_warnings.append("分析补查未返回数据，基于已有数据分析。")
+                    except Exception as exc:  # noqa: BLE001 - 补查失败降级
+                        logger.warning("分析补取数失败（%s），降级用已有数据：%s", model_name, exc)
+                        patch_warnings.append(f"分析补查失败（{exc}），基于已有数据分析。")
+                else:
+                    patch_warnings.append("语义引擎未装配，无法执行分析补查，基于已有数据分析。")
+            ar = _run_analysis_with_span(state, model_name, step_src, params, plan_source)
+            ar.data["plan_source"] = plan_source
+            ar.warnings.extend(patch_warnings)
+            results.append(ar.to_dict())
+            logger.info("分析模型[%s]执行（规划=%s）：%s", model_name, plan_source, "ok" if ar.ok else ar.error)
+
+    return results
+
+
 def build_analyze_data_node(deps: AgentDeps):
     async def analyze_data(state: AgentState) -> Dict[str, Any]:
         query_result = state.get("query_result") or {}
@@ -218,19 +328,9 @@ def build_analyze_data_node(deps: AgentDeps):
         elements = state.get("query_elements") or {}
         dsl = state.get("dsl") or {}
 
-        # 二次分析：判断 -> 生成配置 -> 二次取数（聚合/排名/占比/指标过滤）
-        advanced: Optional[Dict[str, Any]] = None
-        advanced_result: Optional[Dict[str, Any]] = None
-        if _needs_secondary_analysis(state):
-            advanced = await _generate_advanced_analysis(user_text, elements, deps)
-            if advanced.get("metric_result") and deps.metric_engine is not None:
-                dsl2 = {**dsl, "advanced": advanced}
-                try:
-                    advanced_result = await deps.metric_engine.query(dsl2)
-                except Exception as exc:  # noqa: BLE001 - 二次取数失败降级用基础结果
-                    logger.warning("二次取数失败，改用基础取数结果：%s", exc)
-                    advanced_result = None
-            logger.info("二次分析配置：%s", advanced)
+        advanced, advanced_result = await _secondary_analysis(
+            state, deps, user_text, elements, dsl
+        )
 
         summary_src = advanced_result or query_result
         stats = compute_stats(summary_src)
@@ -262,88 +362,9 @@ def build_analyze_data_node(deps: AgentDeps):
         # 规划顺序（P2，对齐 FR14）：LLM 结构化输出优先（model_driven），失败/空计划/
         # 全部非法 -> 回落关键词规则（keyword_plan_multi，多命中支持「趋势+异常」组合）。
         if analysis_enabled and not error:
-            from dmf_agent.analysis.tools import keyword_plan_multi, llm_plan
-
-            asettings = deps.settings.analysis
-            planned: List[Dict[str, Any]] = []
-            plan_source = "keyword"
-            if asettings.model_driven and llm is not None:
-                llm_steps = await llm_plan(llm, user_text, elements)
-                if llm_steps:
-                    planned = llm_steps
-                    plan_source = "llm"
-            if not planned:
-                planned = [{"model": m, "params": {}} for m in keyword_plan_multi(user_text)]
-            planned = planned[: max(0, asettings.max_steps)]
-            results: List[Dict[str, Any]] = []
-            if planned:
-                metrics_names = elements.get("metrics") or []
-                for step in planned:
-                    model_name = str(step.get("model") or "")
-                    params = dict(step.get("params") or {})
-                    if metrics_names and not params.get("metric") and model_name not in (
-                        "analysis_stats", "analysis_cohort", "analysis_funnel",
-                    ):
-                        # 模型未指定目标列时默认取首个指标（与要素抽取对齐）
-                        params.setdefault("metric", metrics_names[0])
-                    # 分析补取数（P2，方案 §3.5）：步 params 带 dsl_patch（对原 DSL 增量
-                    # 修改，如加维度/换过滤）时先补查再分析——走 harness 白名单工具
-                    # `diagnose_fetch`（与归因补查同一工具：dsl 是参数而非硬编码语义），
-                    # 预算计入 harness 计数；补查失败降级用已有数据并在 warnings 说明。
-                    step_src = query_result if model_name == "analysis_distribution" else (advanced_result or query_result)
-                    dsl_patch = params.pop("dsl_patch", None)
-                    patch_warnings: List[str] = []
-                    if isinstance(dsl_patch, dict) and dsl_patch:
-                        base_dsl = dict(dsl or {})
-                        base_dsl.update(dsl_patch)
-                        engine = deps.metric_engine
-                        if engine is not None:
-                            try:
-                                from dmf_agent.harness import HarnessContext, HarnessState
-
-                                hs_raw = state.get("harness_state") or {}
-                                hstate = HarnessState(
-                                    rounds=hs_raw.get("rounds", 0),
-                                    tool_calls=hs_raw.get("tool_calls", 0),
-                                    tokens_used=hs_raw.get("tokens_used", 0),
-                                )
-                                hctx = HarnessContext(
-                                    session_id=state.get("session_id") or "",
-                                    user_id=state.get("user_id") or "",
-                                    tenant_id=state.get("tenant_id") or "",
-                                    round_id=state.get("round_id") or "",
-                                    user_permissions=list(state.get("user_permissions") or []),
-                                )
-
-                                async def _fetch():
-                                    return await engine.query(base_dsl)
-
-                                harness = getattr(deps, "harness", None)
-                                if harness is not None:
-                                    fetched = await harness.invoke(
-                                        "diagnose_fetch", {"dsl": base_dsl}, hctx, hstate, _fetch
-                                    )
-                                else:
-                                    fetched = await _fetch()
-                                if fetched.get("rows") and fetched.get("columns"):
-                                    step_src = fetched
-                                    # 补查计数回写（与 execute_query 同口径）
-                                    state["harness_state"] = hstate.snapshot()
-                                else:
-                                    patch_warnings.append("分析补查未返回数据，基于已有数据分析。")
-                            except Exception as exc:  # noqa: BLE001 - 补查失败降级
-                                logger.warning("分析补取数失败（%s），降级用已有数据：%s", model_name, exc)
-                                patch_warnings.append(f"分析补查失败（{exc}），基于已有数据分析。")
-                        else:
-                            patch_warnings.append("语义引擎未装配，无法执行分析补查，基于已有数据分析。")
-                    ar = _run_analysis_with_span(state, model_name, step_src, params, plan_source)
-                    ar.data["plan_source"] = plan_source
-                    ar.warnings.extend(patch_warnings)
-                    results.append(ar.to_dict())
-                    logger.info("分析模型[%s]执行（规划=%s）：%s", model_name, plan_source, "ok" if ar.ok else ar.error)
-            if results:
-                result["results"] = results
-
+            result["results"] = await _run_analysis_plans(
+                state, deps, user_text, elements, dsl, query_result, advanced_result, llm
+            )
         # 空数据回溯（PRD FR5）：取数成功但实质为空 -> 6 项原因诊断，绝不静默重试；
         # 时间越界且能给出「最新可得窗口」时，诊断附带 redirect，图随后转 ask_time_redirect
         # 找用户确认。已重定向过一次仍为空（如过滤过严）则不再下发重定向卡片，避免循环。

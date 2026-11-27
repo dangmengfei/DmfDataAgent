@@ -51,6 +51,30 @@ def _attribution_fetch_dsl(
     return out
 
 
+async def _available_dims(
+    layer, dsl: Dict[str, Any], business_dims: List[str], time_dim: Optional[str],
+) -> tuple:
+    """可用维度候选与首个指标名。返回 (available, metric_name)；语义层失败按无候选。"""
+    metric_name = ""
+    for m in dsl.get("metrics") or []:
+        if isinstance(m, dict) and m.get("name"):
+            metric_name = str(m["name"])
+            break
+    available: List[str] = []
+    if layer is not None and metric_name:
+        try:
+            metric = layer.resolve_metric(metric_name)
+            if metric is not None:
+                available = [
+                    d
+                    for d in layer.supported_dimensions(metric)
+                    if d != time_dim and d not in business_dims
+                ]
+        except Exception:  # noqa: BLE001 - 语义层解析失败按无候选处理
+            available = []
+    return available, metric_name
+
+
 async def _fetch_diagnosis_data(
     state: AgentState,
     deps: AgentDeps,
@@ -104,24 +128,7 @@ async def _fetch_diagnosis_data(
             return {**qr, "_diagnosis_warnings": warnings}
         return qr
 
-    # 可用维度 = 该指标支持维度 - 时间维度 - 已在结果中的维度
-    metric_name = ""
-    for m in dsl.get("metrics") or []:
-        if isinstance(m, dict) and m.get("name"):
-            metric_name = str(m["name"])
-            break
-    available: List[str] = []
-    if layer is not None and metric_name:
-        try:
-            metric = layer.resolve_metric(metric_name)
-            if metric is not None:
-                available = [
-                    d
-                    for d in layer.supported_dimensions(metric)
-                    if d != time_dim and d not in business_dims
-                ]
-        except Exception:  # noqa: BLE001 - 语义层解析失败按无候选处理
-            available = []
+    available, metric_name = await _available_dims(layer, dsl, business_dims, time_dim)
     planned = await _plan_dims(
         deps.get_chat_model(), metric_name, available, user_query(state)
     )

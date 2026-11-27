@@ -22,6 +22,37 @@ from dmf_agent.analysis.base import (
 _MIN_ROWS = 3
 
 
+def _resolve_pareto_columns(
+    query_result: Dict[str, Any], params: Dict[str, Any], model_name: str,
+) -> tuple:
+    """定位指标列与维度列；不可用时返回 (error, None, None, None, None)。"""
+    columns: List[Any] = query_result.get("columns") or []
+    rows: List[List[Any]] = query_result.get("rows") or []
+
+    metric = str(params.get("metric") or "")
+    if not metric:
+        cols = numeric_columns(query_result)
+        if not cols:
+            return ("结果集中无可分析的数值列", None, None, None, None)
+        metric = cols[0]
+    m_idx = [str(c) for c in columns].index(metric) if metric in [str(c) for c in columns] else -1
+    if m_idx < 0:
+        return (f"数值列[{metric}]不在结果集中", None, None, None, None)
+
+    dimension = str(params.get("dimension") or "")
+    if not dimension:
+        for i, c in enumerate(columns):
+            name = str(c)
+            if name == metric or is_time_column(name, [r[i] for r in rows if i < len(r)]):
+                continue
+            dimension = name
+            break
+    d_idx = [str(c) for c in columns].index(dimension) if dimension in [str(c) for c in columns] else -1
+    if d_idx < 0:
+        return ("结果集中无可用的分类维度列", None, None, None, None)
+    return (None, metric, m_idx, dimension, d_idx)
+
+
 class ParetoModel(AnalysisModel):
     name = "analysis_pareto"
     description = (
@@ -48,33 +79,11 @@ class ParetoModel(AnalysisModel):
                 error=f"样本不足（{len(rows)} 行，帕累托分析需要 ≥{_MIN_ROWS} 行分组数据）",
             )
 
-        metric = str(params.get("metric") or "")
-        if not metric:
-            cols = numeric_columns(query_result)
-            if not cols:
-                return AnalysisResult(
-                    ok=False, model=self.name, summary="", error="结果集中无可分析的数值列"
-                )
-            metric = cols[0]
-        m_idx = [str(c) for c in columns].index(metric) if metric in [str(c) for c in columns] else -1
-        if m_idx < 0:
-            return AnalysisResult(
-                ok=False, model=self.name, summary="", error=f"数值列[{metric}]不在结果集中"
-            )
-
-        dimension = str(params.get("dimension") or "")
-        if not dimension:
-            for i, c in enumerate(columns):
-                name = str(c)
-                if name == metric or is_time_column(name, [r[i] for r in rows if i < len(r)]):
-                    continue
-                dimension = name
-                break
-        d_idx = [str(c) for c in columns].index(dimension) if dimension in [str(c) for c in columns] else -1
-        if d_idx < 0:
-            return AnalysisResult(
-                ok=False, model=self.name, summary="", error="结果集中无可用的分类维度列"
-            )
+        error, metric, m_idx, dimension, d_idx = _resolve_pareto_columns(
+            query_result, params, self.name
+        )
+        if error:
+            return AnalysisResult(ok=False, model=self.name, summary="", error=error)
 
         # 按维值聚合（结果可能同一维值多行，如多时间点）
         agg: Dict[Any, float] = {}

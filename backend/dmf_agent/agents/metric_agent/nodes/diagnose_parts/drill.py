@@ -119,6 +119,46 @@ async def _plan_next_drill(
     }
 
 
+def _drilldown_precheck(
+    deps: AgentDeps, base_result: Dict[str, Any], dsl: Dict[str, Any]
+) -> tuple:
+    """下钻前置守卫。返回 (False,) 表示不应下钻；否则返回
+    (True, ds, primary_dim, layer, engine, time_dim, candidates, parent_options)。"""
+    ds = deps.diagnosis_settings
+    if not ds.enabled or not ds.drilldown_enabled or ds.max_drill_depth <= 0:
+        return (False,)
+    if not base_result.get("ok"):
+        return (False,)
+    if (base_result.get("anomaly") or {}).get("status") != "significant":
+        return (False,)
+    primary_dim = base_result.get("primary_dim")
+    metric = base_result.get("metric")
+    layer = deps.semantic_layer
+    engine = deps.metric_engine
+    if not primary_dim or not metric or layer is None or engine is None:
+        return (False,)
+
+    time_dim = layer.time_dimension_name()
+    if not time_dim:
+        return (False,)
+    metric_obj = layer.resolve_metric(metric)
+    if metric_obj is None:
+        return (False,)
+
+    # 候选下钻维度 = 指标可用维度 - 时间维度 - 结果已有维度（下钻要引入新维度才有信息增量；
+    # 已在结果里的维度组合走 cross_attribution，无需取数）
+    used = [d for d in (dsl.get("dimensions") or []) if d != time_dim]
+    candidates = [
+        d for d in layer.supported_dimensions(metric_obj)
+        if d != time_dim and d not in used
+    ]
+    primary_list = (base_result.get("dimensions") or {}).get(primary_dim) or []
+    parent_options = [r for r in primary_list if r.get("presence", "kept") == "kept"]
+    if not candidates or not parent_options:
+        return (False,)
+    return (True, ds, primary_dim, layer, engine, time_dim, candidates, parent_options)
+
+
 async def _drilldown(
     state: AgentState,
     deps: AgentDeps,
@@ -140,39 +180,12 @@ async def _drilldown(
     触发门槛：异动判定 significant（轻度波动不值得额外取数深挖）。
     返回 (drilldown 路径, warnings)。
     """
-    ds = deps.diagnosis_settings
+    pre = _drilldown_precheck(deps, base_result, dsl)
+    if not pre[0]:
+        return [], []
+    _, ds, primary_dim, layer, engine, time_dim, candidates, parent_options = pre
     warnings: List[str] = []
-    if not ds.enabled or not ds.drilldown_enabled or ds.max_drill_depth <= 0:
-        return [], []
-    if not base_result.get("ok"):
-        return [], []
-    if (base_result.get("anomaly") or {}).get("status") != "significant":
-        return [], []
-    primary_dim = base_result.get("primary_dim")
     metric = base_result.get("metric")
-    layer = deps.semantic_layer
-    engine = deps.metric_engine
-    if not primary_dim or not metric or layer is None or engine is None:
-        return [], []
-
-    time_dim = layer.time_dimension_name()
-    if not time_dim:
-        return [], []
-    metric_obj = layer.resolve_metric(metric)
-    if metric_obj is None:
-        return [], []
-
-    # 候选下钻维度 = 指标可用维度 - 时间维度 - 结果已有维度（下钻要引入新维度才有信息增量；
-    # 已在结果里的维度组合走 cross_attribution，无需取数）
-    used = [d for d in (dsl.get("dimensions") or []) if d != time_dim]
-    candidates = [
-        d for d in layer.supported_dimensions(metric_obj)
-        if d != time_dim and d not in used
-    ]
-    primary_list = (base_result.get("dimensions") or {}).get(primary_dim) or []
-    parent_options = [r for r in primary_list if r.get("presence", "kept") == "kept"]
-    if not candidates or not parent_options:
-        return [], []
 
     llm = deps.get_chat_model() if ds.plan_model_driven else None
     harness = getattr(deps, "harness", None)

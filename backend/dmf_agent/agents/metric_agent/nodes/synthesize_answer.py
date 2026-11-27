@@ -53,45 +53,63 @@ def _format_prior_dialogue(state: AgentState, max_messages: int = 8) -> str:
     return "\n".join(lines)
 
 
-def _build_context(state: AgentState) -> str:
-    sections = []
-    # L2 用户偏好：置顶，让模型优先遵守个人口径/呈现习惯（记忆关闭时该字段为空）
+def _preference_sections(state: AgentState) -> list[str]:
+    """L2 用户偏好：置顶，让模型优先遵守个人口径/呈现习惯（记忆关闭时该字段为空）。"""
     prefs = state.get("preferences") or []
-    if prefs:
-        pref_lines = [
-            f"- {p.get('key')}：{p.get('value')}"
-            + ("（系统推断，仅供参考）" if p.get("source") == "inferred" else "")
-            for p in prefs
-            if p.get("value")
-        ]
-        if pref_lines:
-            sections.append("用户偏好（请优先遵从其口径与呈现习惯）：\n" + "\n".join(pref_lines))
+    if not prefs:
+        return []
+    pref_lines = [
+        f"- {p.get('key')}：{p.get('value')}"
+        + ("（系统推断，仅供参考）" if p.get("source") == "inferred" else "")
+        for p in prefs
+        if p.get("value")
+    ]
+    if not pref_lines:
+        return []
+    return ["用户偏好（请优先遵从其口径与呈现习惯）：\n" + "\n".join(pref_lines)]
+
+
+def _basic_sections(state: AgentState) -> list[str]:
+    """意图 / 最近对话 / 查询要素：三段都是「有则追加一行」，顺序固定。"""
+    out: list[str] = []
     if state.get("intent"):
-        sections.append(f"意图：{state['intent']}")
+        out.append(f"意图：{state['intent']}")
     history_text = _format_prior_dialogue(state)
     if history_text:
-        sections.append(f"最近对话：\n{history_text}")
+        out.append(f"最近对话：\n{history_text}")
     if state.get("query_elements"):
-        sections.append(f"查询要素：{json.dumps(state['query_elements'], ensure_ascii=False)}")
+        out.append(f"查询要素：{json.dumps(state['query_elements'], ensure_ascii=False)}")
+    return out
+
+
+def _guidance_dsl_caliber_sections(state: AgentState) -> list[str]:
+    """FR8 引导 / DSL / FR12 口径：确定性事实，按此顺序交给模型。"""
+    out: list[str] = []
     # FR8：未命中（指标名已提到但语义层未收录）-> 下达"引导创建而非代劳"的硬约束
     missed = (state.get("validation") or {}).get("missed_metrics") or []
     guidance_instruction = build_llm_guidance_instruction(missed)
     if guidance_instruction:
-        sections.append(guidance_instruction)
+        out.append(guidance_instruction)
     if state.get("dsl"):
-        sections.append(f"DSL：{json.dumps(state['dsl'], ensure_ascii=False)}")
+        out.append(f"DSL：{json.dumps(state['dsl'], ensure_ascii=False)}")
     # FR12 指标计算可解释性：把**确定性口径说明**作为事实交给模型引用。
     # 口径由语义层渲染（semantic/engine.py::build_caliber），模型只复述、不改写——
     # 避免 LLM 对公式/同环比定义/过滤条件的复述产生口径漂移。
     caliber_text = caliber_context_text((state.get("query_result") or {}).get("caliber") or {})
     if caliber_text:
-        sections.append(
+        out.append(
             "本次结果口径（**事实**，来自语义层定义；若结论中说明口径，必须与此逐字一致，"
             "不得改写公式或同环比定义）：\n" + caliber_text
         )
+    return out
+
+
+def _analysis_sections(state: AgentState) -> list[str]:
+    """分析结论 / 子任务 / 分布 / 统计量 / 分析模型结果：全部由 state['analysis'] 派生。"""
     analysis = state.get("analysis") or {}
+    out: list[str] = []
     if analysis.get("summary"):
-        sections.append(f"分析结论：{analysis['summary']}")
+        out.append(f"分析结论：{analysis['summary']}")
     # FR10 Sub-Agent 编排：多子任务并行聚合的上下文标注，引导 LLM 分来源组织结论
     if analysis.get("subagent"):
         counts = analysis.get("subagent_counts") or {}
@@ -101,7 +119,7 @@ def _build_context(state: AgentState) -> str:
             f"超时 {counts.get('timed_out', 0)}",
             f"跳过 {counts.get('skipped', 0)}",
         ]
-        sections.append(
+        out.append(
             "本次查询由多个子任务并行编排聚合而成（Sub-Agent 编排，FR10）："
             + "、".join(c_parts)
             + f"，共 {counts.get('total', 0)} 个子任务。"
@@ -111,19 +129,19 @@ def _build_context(state: AgentState) -> str:
     dist = analysis.get("distribution")
     if dist and dist.get("bins"):
         dist_lines = "\n".join(f"- {b['label']}：{b['count']} 个" for b in dist["bins"])
-        sections.append(
+        out.append(
             f"分布分桶（{dist['metric']}，共 {dist['total_count']} 个取值，"
             f"范围 {dist['min']} ~ {dist['max']}）：\n{dist_lines}\n"
             "请基于上述分桶结果描述分布特征（集中区间/长尾），不要编造分桶外的结论。"
         )
     if analysis.get("stats"):
-        sections.append(f"统计量：{json.dumps(analysis['stats'], ensure_ascii=False)}")
+        out.append(f"统计量：{json.dumps(analysis['stats'], ensure_ascii=False)}")
     # 分析模型结果（2026-11-18 P1）：确定性计算，LLM 仅组织语言（先算后说）。
     # 职责切分（方案 §9.2）：correlation 的结论是数值相关强度，不得改写为因果表述。
     for ar in analysis.get("results") or []:
         if not ar.get("ok"):
             if ar.get("error"):
-                sections.append(f"分析模型[{ar.get('model')}]未能完成：{ar['error']}（如实向用户说明）")
+                out.append(f"分析模型[{ar.get('model')}]未能完成：{ar['error']}（如实向用户说明）")
             continue
         lines = [f"分析模型[{ar.get('model')}]结果（确定性计算，请据此组织语言，不要改动数值）："]
         if ar.get("summary"):
@@ -134,223 +152,259 @@ def _build_context(state: AgentState) -> str:
             lines.append(f"- 注意：{w}")
         if ar.get("model") == "analysis_correlation":
             lines.append("  相关性只表示数值关联强度，禁止表述为「A 导致/影响了 B」。")
-        sections.append("\n".join(lines))
-    diag = state.get("diagnosis") or {}
-    if diag.get("ok"):
-        change = diag.get("change") or {}
-        primary_dim = diag.get("primary_dim")
-        primary_list = (diag.get("dimensions") or {}).get(primary_dim) if primary_dim else []
-        same = diag.get("same_contribution_list") or []
-        opp = diag.get("opposite_contribution_list") or []
-        anomaly = diag.get("anomaly") or {}
-        compare_mode = diag.get("compare_mode")
-        if compare_mode == "period":
-            period = change.get("period") or {}
-            basis = (
-                f"对比口径为**期间对比**：本期（{period.get('curr_start')}~{period.get('curr_end')}，"
-                f"{period.get('curr_points')} 个时间点）合计 {change.get('metrics_value')}，"
-                f"上期（{period.get('prev_start')}~{period.get('prev_end')}，"
-                f"{period.get('prev_points')} 个时间点）合计 {change.get('compare_metrics_value')}"
-            )
-        else:
-            basis = (
-                f"对比口径为**端点对比**：{change.get('begin_time')}（{change.get('metrics_value')}）"
-                f"→ {change.get('end_time')}（{change.get('compare_metrics_value')}）"
-            )
-        same_n = "上升" if change.get("change_value", 0) > 0 else "下降"
-        rate_text = (
-            f"变化率 {change.get('change_rate')}"
-            if change.get("change_rate") is not None
-            else "上期无数据、变化率不可计算"
-        )
-        diag_lines = [
-            "归因分析（以下均为基于真实取数结果的确定性计算，请据此生成自然语言解读，"
-            "不要编造数据之外的事实或维度）：",
-            f"- 主指标：【{diag.get('metric')}】。{basis}，变化 {change.get('change_value')}"
-            f"（{same_n}），{rate_text}",
+        out.append("\n".join(lines))
+    return out
+
+
+def _p3_attribution_lines(diag: dict) -> list[str]:
+    """P3 因子归因与指标树分解段（条件不满足则不输出）。"""
+    diag_lines: list[str] = []
+    # P3：因子归因（逐因子替换法）
+    factors = diag.get("factors")
+    if factors and factors.get("factors"):
+        factor_lines = [
+            f"- 因子拆解（{factors.get('metric')} = {factors.get('expr')}，"
+            f"逐因子替换法、基线=上期；合计变化 {factors.get('total_change')}）："
         ]
-        if anomaly:
-            diag_lines.append(
-                f"- 异动前置判定【{anomaly.get('status')}】：{anomaly.get('message')}"
-            )
-            if anomaly.get("status") == "noise":
-                diag_lines.append(
-                    "  注意：波动未达显著水平，**不要**输出维度归因结论，"
-                    "如实说明指标处于正常波动范围即可。"
-                )
-        if diag.get("skipped_dimensions"):
-            diag_lines.append(
-                f"- 已跳过维度归因（波动不显著）：{diag.get('skipped_dimensions')}"
-            )
-        if primary_dim:
-            diag_lines.append(f"- 维度归因（{primary_dim}，按 |变化量| 降序，仅列前8）：")
-            for d in (primary_list or [])[:8]:
-                diag_lines.append(
-                    f"  · {d.get('dim_name')}={d.get('dim_value')}：{d.get('change_value')}"
-                    f"（影响指数 {d.get('effect_index')}，影响占比 {d.get('effect_rate')}）"
-                )
-        added = diag.get("added_members") or []
-        removed = diag.get("removed_members") or []
-        if added or removed:
-            parts = []
-            if added:
-                parts.append(
-                    "本期新增成员（上期无数据，不计入涨跌归因）："
-                    + "、".join(
-                        f"{a.get('dim_name')}={a.get('dim_value')}（{a.get('change_value')}）"
-                        for a in added[:5]
-                    )
-                )
-            if removed:
-                parts.append(
-                    "本期消失成员（本期无数据）："
-                    + "、".join(
-                        f"{r.get('dim_name')}={r.get('dim_value')}（{r.get('change_value')}）"
-                        for r in removed[:5]
-                    )
-                )
-            diag_lines.append("- 成员结构变化：" + "；".join(parts))
-        diag_lines.append(f"- 同向贡献TOP：{json.dumps(same, ensure_ascii=False)}")
-        diag_lines.append(f"- 反向贡献TOP：{json.dumps(opp, ensure_ascii=False)}")
-        # P3：因子归因（逐因子替换法）
-        factors = diag.get("factors")
-        if factors and factors.get("factors"):
-            factor_lines = [
-                f"- 因子拆解（{factors.get('metric')} = {factors.get('expr')}，"
-                f"逐因子替换法、基线=上期；合计变化 {factors.get('total_change')}）："
-            ]
-            for f in factors.get("factors") or []:
-                factor_lines.append(
-                    f"  · {f.get('factor')}（{factors.get('factor_refs', {}).get(f.get('factor'), '')}）："
-                    f"{f.get('baseline')} → {f.get('current')}，"
-                    f"贡献 {f.get('contribution')}"
-                    + (f"（占基线 {f.get('rate')}）" if f.get("rate") is not None else "")
-                )
-            if factors.get("interaction"):
-                factor_lines.append(
-                    f"  · 因子交互（顺序尾差，未摊派）：{factors.get('interaction')}"
-                )
+        for f in factors.get("factors") or []:
             factor_lines.append(
-                "  请按各因子贡献组织「哪一项驱动了变化」的结论，不要改动数值或自行摊派交互项。"
+                f"  · {f.get('factor')}（{factors.get('factor_refs', {}).get(f.get('factor'), '')}）："
+                f"{f.get('baseline')} → {f.get('current')}，"
+                f"贡献 {f.get('contribution')}"
+                + (f"（占基线 {f.get('rate')}）" if f.get("rate") is not None else "")
             )
-            diag_lines.extend(factor_lines)
-        # P3：指标树归因（单层分解）
-        tree = diag.get("tree")
-        if tree and tree.get("children"):
-            tree_lines = [
-                f"- 指标树分解（{tree.get('root')}，根变化 {tree.get('root_change')}）："
-            ]
-            for c in tree.get("children") or []:
-                if c.get("available"):
-                    tree_lines.append(
-                        f"  · {c.get('child')}：变化 {c.get('change')}"
-                        f"（相对贡献 {c.get('share')}）"
-                    )
-                else:
-                    tree_lines.append(f"  · {c.get('child')}：数据不可用，未计入")
-            if tree.get("residual"):
-                tree_lines.append(
-                    f"  · 未解释残差 {tree.get('residual')}（父口径与子口径差，如实说明）"
-                )
-            diag_lines.extend(tree_lines)
-        # P2：两维交叉归因（主维度 × 第二维度）
-        cross = diag.get("cross")
-        if cross and cross.get("cells"):
-            cross_lines = [
-                f"- 两维交叉归因（{cross.get('dim_a')} × {cross.get('dim_b')}，"
-                f"按 |总变化| 降序，仅列前5 组）："
-            ]
-            for cell in (cross.get("cells") or [])[:5]:
-                cross_lines.append(
-                    f"  · {cross.get('dim_a')}={cell.get('dim_a_value')}："
-                    f"{cell.get('change_value')}"
-                    f"（内部按 {cross.get('dim_b')} 拆解："
-                    + "、".join(
-                        f"{c.get('dim_value')}={c.get('change_value')}"
-                        for c in (cell.get("children") or [])[:5]
-                    )
-                    + "）"
-                )
-            if cross.get("truncated"):
-                cross_lines.append(
-                    f"  （组合基数超限，已按贡献截取；完整组合共 {cross.get('total_combos')} 组）"
-                )
-            diag_lines.extend(cross_lines)
-        # P2：递归下钻路径
-        drilldown = diag.get("drilldown") or []
-        if drilldown:
-            drill_lines = ["- 下钻归因路径（逐层定位）："]
-            for node in drilldown:
-                children = "、".join(
-                    f"{c.get('dim_value')}={c.get('change_value')}"
-                    for c in (node.get("children") or [])[:5]
-                )
-                drill_lines.append(
-                    f"  · {node.get('parent_dim')}={node.get('parent_value')}"
-                    f"（该值变化 {node.get('parent_change')}）按 {node.get('dim')} 拆分："
-                    f"{children or '（无）'}"
-                )
-                if node.get("reason"):
-                    drill_lines.append(f"    · 下钻理由：{node.get('reason')}")
-            diag_lines.extend(drill_lines)
-        # 多指标联合归因：次要指标独立归因 + 与主指标的方向关系
-        per_metric = diag.get("per_metric") or []
-        relations = diag.get("metric_relations") or []
-        if relations:
-            rel_parts = []
-            for r in relations:
-                rate = r.get("change_rate")
-                rel_parts.append(
-                    f"{r.get('metric')} 变化 {r.get('change_value')}"
-                    + (f"（{rate}）" if rate is not None else "")
-                    + f"，与主指标【{r.get('vs')}】{r.get('relation')}"
-                )
-            diag_lines.append(
-                "- 多指标联动（方向关系为确定性判定，非因果结论）："
-                + "；".join(rel_parts)
-                + "。若存在背离，请在解读中如实指出并说明这只表明两指标方向相反，"
-                "不构成因果解释。"
+        if factors.get("interaction"):
+            factor_lines.append(
+                f"  · 因子交互（顺序尾差，未摊派）：{factors.get('interaction')}"
             )
-        if per_metric:
-            sec_lines = ["- 其余指标归因（同一取数结果上独立计算）："]
-            for entry in per_metric:
-                if not entry.get("ok"):
-                    sec_lines.append(f"  · {entry.get('metric')}：{entry.get('message')}")
-                    continue
-                ch = entry.get("change") or {}
-                ano = entry.get("anomaly") or {}
-                top_same = (entry.get("same_contribution_list") or [])[:2]
-                top_opp = (entry.get("opposite_contribution_list") or [])[:2]
-                top_text = "、".join(
-                    f"{t.get('dim_value')}={t.get('change_value')}"
-                    for t in list(top_opp) + list(top_same)
-                )
-                sec_lines.append(
-                    f"  · {entry.get('metric')}：变化 {ch.get('change_value')}"
-                    f"（变化率 {ch.get('change_rate')}），异动 {ano.get('status')}"
-                    + (f"，主要贡献：{top_text}" if top_text else "")
-                )
-            diag_lines.extend(sec_lines)
-        hints = diag.get("action_hints") or []
-        if hints:
-            diag_lines.append("行动建议线索（基于上述贡献TOP，供你组织建议）：\n- " + "\n- ".join(hints))
-        # P2：知识库召回的口径/运营文档（建议参考，不作数据结论）
-        advice_docs = diag.get("advice_docs") or []
-        if advice_docs:
-            doc_lines = ["- 知识库参考片段（可用于组织行动建议，注意不要编造其中没有的事实）："]
-            for doc in advice_docs:
-                doc_lines.append(
-                    f"  · 【{doc.get('title') or doc.get('source') or '文档'}】"
-                    f"{str(doc.get('content') or '')[:300]}"
-                )
-            diag_lines.extend(doc_lines)
-        diag_lines.append(
-            f"规则总结参考：{diag.get('global_summary', '')} {diag.get('smart_summary', '')}"
+        factor_lines.append(
+            "  请按各因子贡献组织「哪一项驱动了变化」的结论，不要改动数值或自行摊派交互项。"
         )
-        for w in diag.get("warnings") or []:
-            diag_lines.append(f"归因取数说明（如实转述给用户）：{w}")
-        diag_lines.append("请在解读末尾标注『基于当前数据推断』。")
-        sections.append("\n".join(diag_lines))
+        diag_lines.extend(factor_lines)
+    # P3：指标树归因（单层分解）
+    tree = diag.get("tree")
+    if tree and tree.get("children"):
+        tree_lines = [
+            f"- 指标树分解（{tree.get('root')}，根变化 {tree.get('root_change')}）："
+        ]
+        for c in tree.get("children") or []:
+            if c.get("available"):
+                tree_lines.append(
+                    f"  · {c.get('child')}：变化 {c.get('change')}"
+                    f"（相对贡献 {c.get('share')}）"
+                )
+            else:
+                tree_lines.append(f"  · {c.get('child')}：数据不可用，未计入")
+        if tree.get("residual"):
+            tree_lines.append(
+                f"  · 未解释残差 {tree.get('residual')}（父口径与子口径差，如实说明）"
+            )
+        diag_lines.extend(tree_lines)
+    # P2：两维交叉归因（主维度 × 第二维度）
+    return diag_lines
+
+
+def _cross_drill_lines(diag: dict) -> list[str]:
+    """两维交叉归因与递归下钻路径段（条件不满足则不输出）。"""
+    diag_lines: list[str] = []
+    cross = diag.get("cross")
+    if cross and cross.get("cells"):
+        cross_lines = [
+            f"- 两维交叉归因（{cross.get('dim_a')} × {cross.get('dim_b')}，"
+            f"按 |总变化| 降序，仅列前5 组）："
+        ]
+        for cell in (cross.get("cells") or [])[:5]:
+            cross_lines.append(
+                f"  · {cross.get('dim_a')}={cell.get('dim_a_value')}："
+                f"{cell.get('change_value')}"
+                f"（内部按 {cross.get('dim_b')} 拆解："
+                + "、".join(
+                    f"{c.get('dim_value')}={c.get('change_value')}"
+                    for c in (cell.get("children") or [])[:5]
+                )
+                + "）"
+            )
+        if cross.get("truncated"):
+            cross_lines.append(
+                f"  （组合基数超限，已按贡献截取；完整组合共 {cross.get('total_combos')} 组）"
+            )
+        diag_lines.extend(cross_lines)
+    # P2：递归下钻路径
+    drilldown = diag.get("drilldown") or []
+    if drilldown:
+        drill_lines = ["- 下钻归因路径（逐层定位）："]
+        for node in drilldown:
+            children = "、".join(
+                f"{c.get('dim_value')}={c.get('change_value')}"
+                for c in (node.get("children") or [])[:5]
+            )
+            drill_lines.append(
+                f"  · {node.get('parent_dim')}={node.get('parent_value')}"
+                f"（该值变化 {node.get('parent_change')}）按 {node.get('dim')} 拆分："
+                f"{children or '（无）'}"
+            )
+            if node.get("reason"):
+                drill_lines.append(f"    · 下钻理由：{node.get('reason')}")
+        diag_lines.extend(drill_lines)
+    # 多指标联合归因：次要指标独立归因 + 与主指标的方向关系
+    return diag_lines
+
+
+def _metric_relation_lines(diag: dict) -> list[str]:
+    """其余指标归因与指标间方向关系段（条件不满足则不输出）。"""
+    diag_lines: list[str] = []
+    per_metric = diag.get("per_metric") or []
+    relations = diag.get("metric_relations") or []
+    if relations:
+        rel_parts = []
+        for r in relations:
+            rate = r.get("change_rate")
+            rel_parts.append(
+                f"{r.get('metric')} 变化 {r.get('change_value')}"
+                + (f"（{rate}）" if rate is not None else "")
+                + f"，与主指标【{r.get('vs')}】{r.get('relation')}"
+            )
+        diag_lines.append(
+            "- 多指标联动（方向关系为确定性判定，非因果结论）："
+            + "；".join(rel_parts)
+            + "。若存在背离，请在解读中如实指出并说明这只表明两指标方向相反，"
+            "不构成因果解释。"
+        )
+    if per_metric:
+        sec_lines = ["- 其余指标归因（同一取数结果上独立计算）："]
+        for entry in per_metric:
+            if not entry.get("ok"):
+                sec_lines.append(f"  · {entry.get('metric')}：{entry.get('message')}")
+                continue
+            ch = entry.get("change") or {}
+            ano = entry.get("anomaly") or {}
+            top_same = (entry.get("same_contribution_list") or [])[:2]
+            top_opp = (entry.get("opposite_contribution_list") or [])[:2]
+            top_text = "、".join(
+                f"{t.get('dim_value')}={t.get('change_value')}"
+                for t in list(top_opp) + list(top_same)
+            )
+            sec_lines.append(
+                f"  · {entry.get('metric')}：变化 {ch.get('change_value')}"
+                f"（变化率 {ch.get('change_rate')}），异动 {ano.get('status')}"
+                + (f"，主要贡献：{top_text}" if top_text else "")
+            )
+        diag_lines.extend(sec_lines)
+    return diag_lines
+
+
+def _diagnosis_lines(state: AgentState) -> list[str]:
+    """归因段：主指标概况、因子/树/交叉/下钻/其余指标、行动建议与文档。无 ok 时返回空列表。"""
+    diag = state.get("diagnosis") or {}
+    if not diag.get("ok"):
+        return []
+    change = diag.get("change") or {}
+    primary_dim = diag.get("primary_dim")
+    primary_list = (diag.get("dimensions") or {}).get(primary_dim) if primary_dim else []
+    same = diag.get("same_contribution_list") or []
+    opp = diag.get("opposite_contribution_list") or []
+    anomaly = diag.get("anomaly") or {}
+    compare_mode = diag.get("compare_mode")
+    if compare_mode == "period":
+        period = change.get("period") or {}
+        basis = (
+            f"对比口径为**期间对比**：本期（{period.get('curr_start')}~{period.get('curr_end')}，"
+            f"{period.get('curr_points')} 个时间点）合计 {change.get('metrics_value')}，"
+            f"上期（{period.get('prev_start')}~{period.get('prev_end')}，"
+            f"{period.get('prev_points')} 个时间点）合计 {change.get('compare_metrics_value')}"
+        )
+    else:
+        basis = (
+            f"对比口径为**端点对比**：{change.get('begin_time')}（{change.get('metrics_value')}）"
+            f"→ {change.get('end_time')}（{change.get('compare_metrics_value')}）"
+        )
+    same_n = "上升" if change.get("change_value", 0) > 0 else "下降"
+    rate_text = (
+        f"变化率 {change.get('change_rate')}"
+        if change.get("change_rate") is not None
+        else "上期无数据、变化率不可计算"
+    )
+    diag_lines = [
+        "归因分析（以下均为基于真实取数结果的确定性计算，请据此生成自然语言解读，"
+        "不要编造数据之外的事实或维度）：",
+        f"- 主指标：【{diag.get('metric')}】。{basis}，变化 {change.get('change_value')}"
+        f"（{same_n}），{rate_text}",
+    ]
+    if anomaly:
+        diag_lines.append(
+            f"- 异动前置判定【{anomaly.get('status')}】：{anomaly.get('message')}"
+        )
+        if anomaly.get("status") == "noise":
+            diag_lines.append(
+                "  注意：波动未达显著水平，**不要**输出维度归因结论，"
+                "如实说明指标处于正常波动范围即可。"
+            )
+    if diag.get("skipped_dimensions"):
+        diag_lines.append(
+            f"- 已跳过维度归因（波动不显著）：{diag.get('skipped_dimensions')}"
+        )
+    if primary_dim:
+        diag_lines.append(f"- 维度归因（{primary_dim}，按 |变化量| 降序，仅列前8）：")
+        for d in (primary_list or [])[:8]:
+            diag_lines.append(
+                f"  · {d.get('dim_name')}={d.get('dim_value')}：{d.get('change_value')}"
+                f"（影响指数 {d.get('effect_index')}，影响占比 {d.get('effect_rate')}）"
+            )
+    added = diag.get("added_members") or []
+    removed = diag.get("removed_members") or []
+    if added or removed:
+        parts = []
+        if added:
+            parts.append(
+                "本期新增成员（上期无数据，不计入涨跌归因）："
+                + "、".join(
+                    f"{a.get('dim_name')}={a.get('dim_value')}（{a.get('change_value')}）"
+                    for a in added[:5]
+                )
+            )
+        if removed:
+            parts.append(
+                "本期消失成员（本期无数据）："
+                + "、".join(
+                    f"{r.get('dim_name')}={r.get('dim_value')}（{r.get('change_value')}）"
+                    for r in removed[:5]
+                )
+            )
+        diag_lines.append("- 成员结构变化：" + "；".join(parts))
+    diag_lines.append(f"- 同向贡献TOP：{json.dumps(same, ensure_ascii=False)}")
+    diag_lines.append(f"- 反向贡献TOP：{json.dumps(opp, ensure_ascii=False)}")
+    diag_lines.extend(_p3_attribution_lines(diag))
+    diag_lines.extend(_cross_drill_lines(diag))
+    diag_lines.extend(_metric_relation_lines(diag))
+    hints = diag.get("action_hints") or []
+    if hints:
+        diag_lines.append("行动建议线索（基于上述贡献TOP，供你组织建议）：\n- " + "\n- ".join(hints))
+    # P2：知识库召回的口径/运营文档（建议参考，不作数据结论）
+    advice_docs = diag.get("advice_docs") or []
+    if advice_docs:
+        doc_lines = ["- 知识库参考片段（可用于组织行动建议，注意不要编造其中没有的事实）："]
+        for doc in advice_docs:
+            doc_lines.append(
+                f"  · 【{doc.get('title') or doc.get('source') or '文档'}】"
+                f"{str(doc.get('content') or '')[:300]}"
+            )
+        diag_lines.extend(doc_lines)
+    diag_lines.append(
+        f"规则总结参考：{diag.get('global_summary', '')} {diag.get('smart_summary', '')}"
+    )
+    for w in diag.get("warnings") or []:
+        diag_lines.append(f"归因取数说明（如实转述给用户）：{w}")
+    diag_lines.append("请在解读末尾标注『基于当前数据推断』。")
+    return diag_lines
+
+
+def _build_context(state: AgentState) -> str:
+    sections = []
+    sections.extend(_preference_sections(state))
+    sections.extend(_basic_sections(state))
+    sections.extend(_guidance_dsl_caliber_sections(state))
+    sections.extend(_analysis_sections(state))
+    sections.extend(_diagnosis_lines(state))
     # 数据明细 + 描述性统计（迁移自老 df_analysis_report 的报告输入）
     qr = state.get("query_result") or {}
     if qr.get("error"):
@@ -483,6 +537,217 @@ def _render_skill_block(sk: Dict[str, Any]) -> str:
     )
 
 
+def _metric_query_answer(state: AgentState, skills_line: str, multi_query_line: str) -> str:
+    """metric_query 意图的模板答复：表格 / 空数据回溯 / 分布 / 口径。"""
+    analysis = state.get("analysis") or {}
+    # FR10 Sub-Agent：多子任务聚合已有逐子任务明细，直接渲染，不再用单表兜底
+    if analysis.get("subagent"):
+        return (
+            "> 当前未启用 LLM，以下为基于**真实取数结果**的多子任务聚合摘要。\n\n"
+            f"{_render_subagent_block(state)}\n\n"
+            "_提示：配置 DMF_LLM-* 后可获得跨子任务的自然语言综合解读；"
+            "子任务并行编排见 PRD FR10。_"
+        )
+    stats = analysis.get("stats") or {}
+    qr = state.get("query_result") or {}
+    stats_lines = "\n".join(
+        f"| {name} | {s['total']} | {s['avg']} | {s['max']} | {s['min']} |"
+        for name, s in stats.items()
+    )
+    stats_table = (
+        f"| 指标 | 合计 | 均值 | 最大 | 最小 |\n|---|---|---|---|---|\n{stats_lines}"
+        if stats_lines
+        else "（无数据）"
+    )
+    code = qr.get("error_code")
+    error_line = (
+        f"\n**取数错误**：{qr['error']}"
+        + (f"（错误码 {code}）" if code else "")
+        + "\n"
+        if qr.get("error")
+        else ""
+    )
+    source_line = (
+        f"**取数来源**：{qr.get('engine', 'metricflow')} -> StarRocks"
+        f"，返回 {qr.get('row_count', 0)} 行，耗时 {qr.get('elapsed_ms', 0)} ms\n\n"
+    )
+    # 空数据回溯（PRD FR5）：呈现原因 + 数据截至时间 + 确认后再重查（不静默重试）
+    empty_block = ""
+    empty_diag = analysis.get("empty_diagnosis")
+    # 纯聚合在时间窗无数据时 StarRocks 仍返回一行全 NULL（row_count=1），
+    # 这里按"实质为空"表述，避免出现"返回 1 行"与"未返回数据"并存的矛盾文案。
+    if is_effectively_empty(qr):
+        source_line = (
+            f"**取数来源**：{qr.get('engine', 'metricflow')} -> StarRocks"
+            f"，未返回数据，耗时 {qr.get('elapsed_ms', 0)} ms\n\n"
+        )
+    if empty_diag and empty_diag.get("is_empty"):
+        as_of = empty_diag.get("data_as_of") or "未知"
+        cause_md = "\n".join(
+            f"- **{c.get('label')}**（{c.get('level')}）：{c.get('detail')}\n"
+            f"  - 建议：{c.get('suggestion')}"
+            for c in empty_diag.get("causes", [])
+        )
+        empty_block = (
+            "\n**⚠️ 查询成功但未返回数据（数据截至 " + as_of + "）**，可能原因：\n\n"
+            f"{cause_md}\n\n"
+            "> 我不会自动重试。请确认是否要我按上述建议（如放宽时间窗 / 去掉过滤条件）重新查询？\n\n"
+        )
+    # 分布分桶表（FR2）：确定性统计结果，直方图由前端据 trace 绘制
+    dist_block = ""
+    dist = analysis.get("distribution")
+    if dist and dist.get("bins"):
+        dist_rows = "\n".join(
+            f"| {b['label']} | {b['count']} |" for b in dist["bins"]
+        )
+        dist_block = (
+            f"\n**{dist['metric']} 分布**（共 {dist['total_count']} 个取值，"
+            f"范围 {dist['min']} ~ {dist['max']}）：\n\n"
+            f"| 区间 | 数量 |\n|---|---|\n{dist_rows}\n\n"
+        )
+    create_guidance = resolve_create_guidance(state.get("validation"))
+    # FR12：模板路径没有 LLM 去复述口径，因此直接附确定性口径块（可追溯）
+    caliber_block = caliber_markdown(qr.get("caliber") or {})
+    return (
+        "> 当前未启用 LLM，以下为基于**真实取数结果**的统计摘要。\n\n"
+        f"**查询要素**：{json.dumps(state.get('query_elements') or {}, ensure_ascii=False)}\n\n"
+        f"{source_line}{error_line}{empty_block}{dist_block}"
+        f"**数据统计**：\n\n{stats_table}\n\n"
+        f"{analysis.get('summary', '')}\n\n{skills_line}{multi_query_line}"
+        + (f"{create_guidance}\n\n" if create_guidance else "")
+        + caliber_block
+        + "_提示：配置 DMF_LLM-* 后可获得自然语言解读；取数链路为语义层 -> MetricFlow 编译 -> StarRocks。_"
+    )
+
+
+def _ok_structure_lines(diag: dict, anomaly: dict, diag_lines: list) -> None:
+    """归因成功分支：异动、跳过维度、同向/反向贡献、新增与消失成员（追加到 diag_lines）。"""
+    if anomaly.get("message"):
+        diag_lines.append(
+            f"\n**异动判定（{anomaly.get('status')}）**：{anomaly.get('message')}"
+        )
+    if diag.get("skipped_dimensions"):
+        diag_lines.append(
+            f"（波动未达显著水平，已跳过维度归因：{'、'.join(diag['skipped_dimensions'])}）"
+        )
+    for item in diag.get("same_contribution_list") or []:
+        diag_lines.append(
+            f"- 【{item.get('dim_name')}-{item.get('dim_value')}】影响该指标 {item.get('change_value')}"
+        )
+    for item in diag.get("opposite_contribution_list") or []:
+        diag_lines.append(
+            f"- 【{item.get('dim_name')}-{item.get('dim_value')}】（反向）影响该指标 {item.get('change_value')}"
+        )
+    added = diag.get("added_members") or []
+    removed = diag.get("removed_members") or []
+    if added:
+        diag_lines.append(
+            "**本期新增成员**（上期无数据，不计入涨跌归因）："
+            + "、".join(f"{a.get('dim_value')}" for a in added[:5])
+        )
+    if removed:
+        diag_lines.append(
+            "**本期消失成员**："
+            + "、".join(f"{r.get('dim_value')}" for r in removed[:5])
+        )
+
+def _ok_drill_factor_lines(diag: dict, diag_lines: list) -> None:
+    """归因成功分支：两维交叉、递归下钻、因子拆解与指标树（追加到 diag_lines）。"""
+    cross = diag.get("cross")
+    if cross and cross.get("cells"):
+        diag_lines.append("**两维交叉归因**（"
+                          f"{cross.get('dim_a')} × {cross.get('dim_b')}）：")
+        for cell in (cross.get("cells") or [])[:5]:
+            diag_lines.append(
+                f"- {cross.get('dim_a')}={cell.get('dim_a_value')}："
+                f"{cell.get('change_value')}（按 {cross.get('dim_b')} 拆解："
+                + "、".join(
+                    f"{c.get('dim_value')}={c.get('change_value')}"
+                    for c in (cell.get("children") or [])[:5]
+                )
+                + "）"
+            )
+    drilldown = diag.get("drilldown") or []
+    if drilldown:
+        diag_lines.append("**下钻归因路径**：")
+        for node in drilldown:
+            diag_lines.append(
+                f"- {node.get('parent_dim')}={node.get('parent_value')}"
+                f"（变化 {node.get('parent_change')}）按 {node.get('dim')} 拆分："
+                + "、".join(
+                    f"{c.get('dim_value')}={c.get('change_value')}"
+                    for c in (node.get("children") or [])[:5]
+                )
+            )
+    factors = diag.get("factors")
+    if factors and factors.get("factors"):
+        from dmf_agent.diagnosis.factors import summarize_factors
+
+        text = summarize_factors(str(diag.get("metric") or ""), factors)
+        if text:
+            diag_lines.append(f"**因子拆解**：{text}")
+    tree = diag.get("tree")
+    if tree and tree.get("children"):
+        from dmf_agent.diagnosis.tree import summarize_tree
+
+        text = summarize_tree(tree)
+        if text:
+            diag_lines.append(f"**指标树分解**：{text}")
+
+def _ok_relation_lines(diag: dict, diag_lines: list) -> None:
+    """归因成功分支：指标间方向关系与其余指标归因（追加到 diag_lines）。"""
+    relations = diag.get("metric_relations") or []
+    if relations:
+        rel_text = "；".join(
+            f"{r.get('metric')} 变化 {r.get('change_value')}，与主指标{r.get('relation')}"
+            for r in relations
+        )
+        diag_lines.append(f"**多指标联动**（方向判定，非因果）：{rel_text}。")
+    per_metric = diag.get("per_metric") or []
+    if per_metric:
+        diag_lines.append("**其余指标归因**（同一取数结果上独立计算）：")
+        for entry in per_metric:
+            if not entry.get("ok"):
+                diag_lines.append(f"- {entry.get('metric')}：{entry.get('message')}")
+                continue
+            ch = entry.get("change") or {}
+            ano = entry.get("anomaly") or {}
+            diag_lines.append(
+                f"- {entry.get('metric')}：变化 {ch.get('change_value')}"
+                f"（变化率 {ch.get('change_rate')}），异动 {ano.get('status')}"
+            )
+
+def _diagnosis_ok_answer(diag: dict) -> str:
+    """归因成功分支：主结论、维度/结构/因子/树/交叉/下钻/其余指标与建议。"""
+    anomaly = diag.get("anomaly") or {}
+    diag_lines = [diag.get("global_summary", ""), diag.get("smart_summary", "")]
+    _ok_structure_lines(diag, anomaly, diag_lines)
+    _ok_drill_factor_lines(diag, diag_lines)
+    _ok_relation_lines(diag, diag_lines)
+    for w in diag.get("warnings") or []:
+        diag_lines.append(f"> 说明：{w}")
+    hints = diag.get("action_hints") or []
+    if hints:
+        diag_lines.append("\n**行动建议线索（基于当前数据推断）**：")
+        diag_lines.extend(f"- {h}" for h in hints)
+    return "**归因分析（基于真实取数结果）**\n\n" + "\n".join(diag_lines)
+
+
+def _diagnosis_answer(state: AgentState) -> str:
+    """diagnosis 意图的模板答复：归因结论与依据。"""
+    analysis = state.get("analysis") or {}
+    diag = state.get("diagnosis") or {}
+    if diag.get("ok"):
+        return _diagnosis_ok_answer(diag)
+    message = diag.get("message", analysis.get("summary", "暂无可分析数据。"))
+    warning_text = "".join(f"\n> 说明：{w}" for w in diag.get("warnings") or [])
+    return (
+        "> 已识别意图：**指标归因**。\n\n"
+        f"{message}{warning_text}"
+        "\n\n_提示：完整归因（因子归因 / 指标树 / 行动建议）见 MIGRATION Phase 4c 遗留。_"
+    )
+
+
 def _template_answer(state: AgentState) -> str:
     """mock 模式下的模板答复，保证链路可端到端验证。"""
     intent = state.get("intent", "chitchat")
@@ -509,193 +774,9 @@ def _template_answer(state: AgentState) -> str:
         return _render_skill_block(sk)
 
     if intent == "metric_query":
-        analysis = state.get("analysis") or {}
-        # FR10 Sub-Agent：多子任务聚合已有逐子任务明细，直接渲染，不再用单表兜底
-        if analysis.get("subagent"):
-            return (
-                "> 当前未启用 LLM，以下为基于**真实取数结果**的多子任务聚合摘要。\n\n"
-                f"{_render_subagent_block(state)}\n\n"
-                "_提示：配置 DMF_LLM-* 后可获得跨子任务的自然语言综合解读；"
-                "子任务并行编排见 PRD FR10。_"
-            )
-        stats = analysis.get("stats") or {}
-        qr = state.get("query_result") or {}
-        stats_lines = "\n".join(
-            f"| {name} | {s['total']} | {s['avg']} | {s['max']} | {s['min']} |"
-            for name, s in stats.items()
-        )
-        stats_table = (
-            f"| 指标 | 合计 | 均值 | 最大 | 最小 |\n|---|---|---|---|---|\n{stats_lines}"
-            if stats_lines
-            else "（无数据）"
-        )
-        code = qr.get("error_code")
-        error_line = (
-            f"\n**取数错误**：{qr['error']}"
-            + (f"（错误码 {code}）" if code else "")
-            + "\n"
-            if qr.get("error")
-            else ""
-        )
-        source_line = (
-            f"**取数来源**：{qr.get('engine', 'metricflow')} -> StarRocks"
-            f"，返回 {qr.get('row_count', 0)} 行，耗时 {qr.get('elapsed_ms', 0)} ms\n\n"
-        )
-        # 空数据回溯（PRD FR5）：呈现原因 + 数据截至时间 + 确认后再重查（不静默重试）
-        empty_block = ""
-        empty_diag = analysis.get("empty_diagnosis")
-        # 纯聚合在时间窗无数据时 StarRocks 仍返回一行全 NULL（row_count=1），
-        # 这里按"实质为空"表述，避免出现"返回 1 行"与"未返回数据"并存的矛盾文案。
-        if is_effectively_empty(qr):
-            source_line = (
-                f"**取数来源**：{qr.get('engine', 'metricflow')} -> StarRocks"
-                f"，未返回数据，耗时 {qr.get('elapsed_ms', 0)} ms\n\n"
-            )
-        if empty_diag and empty_diag.get("is_empty"):
-            as_of = empty_diag.get("data_as_of") or "未知"
-            cause_md = "\n".join(
-                f"- **{c.get('label')}**（{c.get('level')}）：{c.get('detail')}\n"
-                f"  - 建议：{c.get('suggestion')}"
-                for c in empty_diag.get("causes", [])
-            )
-            empty_block = (
-                "\n**⚠️ 查询成功但未返回数据（数据截至 " + as_of + "）**，可能原因：\n\n"
-                f"{cause_md}\n\n"
-                "> 我不会自动重试。请确认是否要我按上述建议（如放宽时间窗 / 去掉过滤条件）重新查询？\n\n"
-            )
-        # 分布分桶表（FR2）：确定性统计结果，直方图由前端据 trace 绘制
-        dist_block = ""
-        dist = analysis.get("distribution")
-        if dist and dist.get("bins"):
-            dist_rows = "\n".join(
-                f"| {b['label']} | {b['count']} |" for b in dist["bins"]
-            )
-            dist_block = (
-                f"\n**{dist['metric']} 分布**（共 {dist['total_count']} 个取值，"
-                f"范围 {dist['min']} ~ {dist['max']}）：\n\n"
-                f"| 区间 | 数量 |\n|---|---|\n{dist_rows}\n\n"
-            )
-        create_guidance = resolve_create_guidance(state.get("validation"))
-        # FR12：模板路径没有 LLM 去复述口径，因此直接附确定性口径块（可追溯）
-        caliber_block = caliber_markdown(qr.get("caliber") or {})
-        return (
-            "> 当前未启用 LLM，以下为基于**真实取数结果**的统计摘要。\n\n"
-            f"**查询要素**：{json.dumps(state.get('query_elements') or {}, ensure_ascii=False)}\n\n"
-            f"{source_line}{error_line}{empty_block}{dist_block}"
-            f"**数据统计**：\n\n{stats_table}\n\n"
-            f"{analysis.get('summary', '')}\n\n{skills_line}{multi_query_line}"
-            + (f"{create_guidance}\n\n" if create_guidance else "")
-            + caliber_block
-            + "_提示：配置 DMF_LLM-* 后可获得自然语言解读；取数链路为语义层 -> MetricFlow 编译 -> StarRocks。_"
-        )
+        return _metric_query_answer(state, skills_line, multi_query_line)
     if intent == "diagnosis":
-        analysis = state.get("analysis") or {}
-        diag = state.get("diagnosis") or {}
-        if diag.get("ok"):
-            anomaly = diag.get("anomaly") or {}
-            diag_lines = [diag.get("global_summary", ""), diag.get("smart_summary", "")]
-            if anomaly.get("message"):
-                diag_lines.append(
-                    f"\n**异动判定（{anomaly.get('status')}）**：{anomaly.get('message')}"
-                )
-            if diag.get("skipped_dimensions"):
-                diag_lines.append(
-                    f"（波动未达显著水平，已跳过维度归因：{'、'.join(diag['skipped_dimensions'])}）"
-                )
-            for item in diag.get("same_contribution_list") or []:
-                diag_lines.append(
-                    f"- 【{item.get('dim_name')}-{item.get('dim_value')}】影响该指标 {item.get('change_value')}"
-                )
-            for item in diag.get("opposite_contribution_list") or []:
-                diag_lines.append(
-                    f"- 【{item.get('dim_name')}-{item.get('dim_value')}】（反向）影响该指标 {item.get('change_value')}"
-                )
-            added = diag.get("added_members") or []
-            removed = diag.get("removed_members") or []
-            if added:
-                diag_lines.append(
-                    "**本期新增成员**（上期无数据，不计入涨跌归因）："
-                    + "、".join(f"{a.get('dim_value')}" for a in added[:5])
-                )
-            if removed:
-                diag_lines.append(
-                    "**本期消失成员**："
-                    + "、".join(f"{r.get('dim_value')}" for r in removed[:5])
-                )
-            cross = diag.get("cross")
-            if cross and cross.get("cells"):
-                diag_lines.append("**两维交叉归因**（"
-                                  f"{cross.get('dim_a')} × {cross.get('dim_b')}）：")
-                for cell in (cross.get("cells") or [])[:5]:
-                    diag_lines.append(
-                        f"- {cross.get('dim_a')}={cell.get('dim_a_value')}："
-                        f"{cell.get('change_value')}（按 {cross.get('dim_b')} 拆解："
-                        + "、".join(
-                            f"{c.get('dim_value')}={c.get('change_value')}"
-                            for c in (cell.get("children") or [])[:5]
-                        )
-                        + "）"
-                    )
-            drilldown = diag.get("drilldown") or []
-            if drilldown:
-                diag_lines.append("**下钻归因路径**：")
-                for node in drilldown:
-                    diag_lines.append(
-                        f"- {node.get('parent_dim')}={node.get('parent_value')}"
-                        f"（变化 {node.get('parent_change')}）按 {node.get('dim')} 拆分："
-                        + "、".join(
-                            f"{c.get('dim_value')}={c.get('change_value')}"
-                            for c in (node.get("children") or [])[:5]
-                        )
-                    )
-            factors = diag.get("factors")
-            if factors and factors.get("factors"):
-                from dmf_agent.diagnosis.factors import summarize_factors
-
-                text = summarize_factors(str(diag.get("metric") or ""), factors)
-                if text:
-                    diag_lines.append(f"**因子拆解**：{text}")
-            tree = diag.get("tree")
-            if tree and tree.get("children"):
-                from dmf_agent.diagnosis.tree import summarize_tree
-
-                text = summarize_tree(tree)
-                if text:
-                    diag_lines.append(f"**指标树分解**：{text}")
-            relations = diag.get("metric_relations") or []
-            if relations:
-                rel_text = "；".join(
-                    f"{r.get('metric')} 变化 {r.get('change_value')}，与主指标{r.get('relation')}"
-                    for r in relations
-                )
-                diag_lines.append(f"**多指标联动**（方向判定，非因果）：{rel_text}。")
-            per_metric = diag.get("per_metric") or []
-            if per_metric:
-                diag_lines.append("**其余指标归因**（同一取数结果上独立计算）：")
-                for entry in per_metric:
-                    if not entry.get("ok"):
-                        diag_lines.append(f"- {entry.get('metric')}：{entry.get('message')}")
-                        continue
-                    ch = entry.get("change") or {}
-                    ano = entry.get("anomaly") or {}
-                    diag_lines.append(
-                        f"- {entry.get('metric')}：变化 {ch.get('change_value')}"
-                        f"（变化率 {ch.get('change_rate')}），异动 {ano.get('status')}"
-                    )
-            for w in diag.get("warnings") or []:
-                diag_lines.append(f"> 说明：{w}")
-            hints = diag.get("action_hints") or []
-            if hints:
-                diag_lines.append("\n**行动建议线索（基于当前数据推断）**：")
-                diag_lines.extend(f"- {h}" for h in hints)
-            return "**归因分析（基于真实取数结果）**\n\n" + "\n".join(diag_lines)
-        message = diag.get("message", analysis.get("summary", "暂无可分析数据。"))
-        warning_text = "".join(f"\n> 说明：{w}" for w in diag.get("warnings") or [])
-        return (
-            "> 已识别意图：**指标归因**。\n\n"
-            f"{message}{warning_text}"
-            "\n\n_提示：完整归因（因子归因 / 指标树 / 行动建议）见 MIGRATION Phase 4c 遗留。_"
-        )
+        return _diagnosis_answer(state)
     if intent == "create":
         cr = state.get("create_result") or {}
         if cr.get("ok"):

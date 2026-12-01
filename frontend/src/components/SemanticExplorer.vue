@@ -309,6 +309,53 @@
             :formatter="row => fmtCell(row[c])" min-width="120" show-overflow-tooltip
           />
         </el-table>
+
+        <!-- 分析模型试算（2026-11 P3）：对本次查询结果运行分析模型（确定性计算） -->
+        <div v-if="!semExp.run.error && semExp.run.rows.length" class="trial-box">
+          <el-divider content-position="left">
+            <span class="trial-title">分析模型试算（对上方结果集）</span>
+          </el-divider>
+          <div class="trial-controls">
+            <el-select
+              v-model="semExp.analysisModel" filterable placeholder="选择分析模型"
+              size="small" class="trial-model"
+              @focus="loadAnalysisModels"
+              @visible-change="(v) => v && loadAnalysisModels()"
+            >
+              <el-option
+                v-for="m in semExp.analysisModels" :key="m.name" :value="m.name"
+                :label="m.name"
+              >
+                <span>{{ m.name }}</span>
+                <span class="trial-opt-desc">{{ m.description }}</span>
+              </el-option>
+            </el-select>
+            <el-input
+              v-model="semExp.analysisParams" size="small" class="trial-params"
+              placeholder='参数 JSON，如 {"metric": "GMV"}（可空）'
+            />
+            <el-button
+              type="primary" size="small" plain :loading="semExp.analysisLoading"
+              @click="runAnalysisTrial"
+            >试算</el-button>
+          </div>
+          <el-alert
+            v-if="semExp.analysisError" :title="semExp.analysisError" type="warning"
+            show-icon :closable="true" class="trial-alert" @close="semExp.analysisError = ''"
+          />
+          <div v-if="semExp.analysisResult" class="trial-result">
+            <el-tag :type="semExp.analysisResult.ok ? 'success' : 'danger'" size="small">
+              {{ semExp.analysisResult.model }}
+            </el-tag>
+            <div class="trial-summary">{{ semExp.analysisResult.summary || semExp.analysisResult.error }}</div>
+            <ul v-if="semExp.analysisResult.insight_lines && semExp.analysisResult.insight_lines.length > 1" class="trial-insights">
+              <li v-for="(line, i) in semExp.analysisResult.insight_lines.slice(1)" :key="i">{{ line }}</li>
+            </ul>
+            <div v-if="semExp.analysisResult.warnings && semExp.analysisResult.warnings.length" class="trial-warn">
+              <div v-for="(w, i) in semExp.analysisResult.warnings" :key="'w' + i">⚠ {{ w }}</div>
+            </div>
+          </div>
+        </div>
       </el-card>
     </div>
 
@@ -352,6 +399,8 @@ import {
   runSemanticCompile,
   runSemanticQuery,
   resetSemanticForm,
+  loadAnalysisModels,
+  runAnalysisTrial,
   hasPerm
 } from '../store'
 // 显式导入（该组件也可被自动导入，此处为了可读性与 lint 友好）
@@ -691,6 +740,19 @@ function exportCsv() {
 .caliber-line .sc-row { display: flex; gap: 6px; align-items: flex-start; }
 .caliber-line .sc-k { flex: 0 0 58px; color: var(--muted); }
 .caliber-line .sc-v { flex: 1; min-width: 0; word-break: break-word; color: var(--text-2); }
+
+/* ---- 分析模型试算（2026-11 P3）---- */
+.trial-box { margin-top: 14px; }
+.trial-box .trial-title { font-size: 13px; font-weight: 600; color: #5b6b7f; }
+.trial-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.trial-controls .trial-model { width: 260px; flex: 0 0 auto; }
+.trial-controls .trial-params { flex: 1; min-width: 200px; max-width: 420px; }
+.trial-opt-desc { float: right; color: var(--muted); font-size: 11px; margin-left: 12px; overflow: hidden; text-overflow: ellipsis; max-width: 320px; }
+.trial-alert { margin-bottom: 8px; }
+.trial-result { background: #f6f8fa; border-radius: 6px; padding: 8px 12px; font-size: 12px; line-height: 1.7; }
+.trial-result .trial-summary { font-weight: 600; color: var(--text-1); margin: 6px 0 2px; }
+.trial-result .trial-insights { margin: 4px 0 0; padding-left: 18px; color: var(--text-2); }
+.trial-result .trial-warn { margin-top: 4px; color: #a9661f; }
 .card-hd .scroll-tip {
   display: inline-flex; align-items: center;
   padding: 2px 8px; border-radius: 10px;

@@ -17,6 +17,9 @@ class EvalCase:
     expected_intent: str
     expected_metrics: List[str] = field(default_factory=list)
     expected_skills: List[str] = field(default_factory=list)
+    # 期望触发的分析模型（2026-11-19 P2，数据分析能力提升）：问句含分析诉求时断言
+    # analysis.results 中出现了哪些模型（子集匹配——结果中至少包含这些模型，允许多）
+    expected_models: List[str] = field(default_factory=list)
 
 
 DEFAULT_CASES: List[EvalCase] = [
@@ -33,4 +36,14 @@ DEFAULT_CASES: List[EvalCase] = [
              expected_intent="dimension_query"),
     EvalCase(name="chitchat", query="你好呀",
              expected_intent="chitchat"),
+    # ---- 分析模型用例（2026-11-19 P2）：断言 analysis.results 触发了期望模型 ----
+    EvalCase(name="analysis_trend", query="近7天GMV走势怎么样，帮我分析下趋势",
+             expected_intent="metric_query", expected_metrics=["GMV"],
+             expected_models=["analysis_trend"]),
+    EvalCase(name="analysis_anomaly", query="近7天GMV有没有异常波动",
+             expected_intent="metric_query", expected_metrics=["GMV"],
+             expected_models=["analysis_anomaly"]),
+    EvalCase(name="analysis_pareto", query="各门店GMV做个二八分析，看头部贡献",
+             expected_intent="metric_query", expected_metrics=["GMV"],
+             expected_models=["analysis_pareto"]),
 ]

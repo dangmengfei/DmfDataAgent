@@ -54,8 +54,11 @@ class AgentState(TypedDict, total=False):
     query_result: dict[str, Any]
     # analyze_data 节点产出：{summary, stats}
     analysis: dict[str, Any]
-    # diagnose 节点产出（intent=diagnosis）：{ok, metric, change, dimensions,
-    # same/opposite_contribution_list, smart_summary, global_summary}（Phase 4c）
+    # diagnose 节点产出（intent=diagnosis）：{ok, metric, compare_mode(period|endpoint),
+    # change, anomaly{status,method,score,outliers,message}, dimensions,
+    # same/opposite_contribution_list, added/removed_members, smart_summary,
+    # global_summary, action_hints, skipped_dimensions?, warnings?, fetched_dsl?}
+    # （Phase 4c + 2026-11-12 归因优化 P1，见 doc/改造记录.md）
     diagnosis: dict[str, Any]
     # create 节点产出（intent=create，FR8）：{ok, metric_key, name, status, problems, message}
     # 落库成功后 ok=True 含草稿 key；校验/落库失败 ok=False 含 problems/message
@@ -112,6 +115,8 @@ class AgentState(TypedDict, total=False):
     # ---- P0-2 合规安全：输入被拦截时直接跳至终态 ----
     security_blocked: bool
     security_block_reason: str
+    # 注意：本轮 OTel tracer 不放在 State 里（运行时对象，会随 debug 流式事件下发），
+    # 改由 dmf_agent.core.round_context 的 ContextVar 传递。
 
 
 def last_human_text(state: AgentState) -> str:

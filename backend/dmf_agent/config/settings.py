@@ -586,6 +586,50 @@ class AuthSettings(BaseModel):
     password_min_length: int = 6
 
 
+class DiagnosisSettings(BaseModel):
+    """归因分析增强（P1 期间对比 + 异动前置 + 自动补维度；P2 交叉/下钻/建议）。
+
+    P1：
+    - enabled：总开关。关闭时 diagnose 节点回退旧行为（端点对比归因，无补取数/无异动判定），
+      供线上回归兜底。
+    - compare_mode：period（期间对比，本期=时间轴后半段，上期=前半段）| endpoint
+      （旧端点对比：仅取首尾两个时间点，易被单日噪声带偏）。
+    - auto_fetch_dims：取数结果缺时间列或无维度分组时，自动发一次补充 GROUP BY 查询
+      （走 harness 白名单工具 `diagnose_fetch`）；失败降级用原始取数结果，不阻断。
+    - max_auto_dims：自动补维度时最多选取的维度数（按语义层声明顺序，LLM 可规划优先级）。
+
+    P2（2026-11-16，doc/归因分析优化方案.md §6）：
+    - cross_enabled：两维交叉归因（纯计算零取数，结果含 ≥2 个业务维度且期间口径时计算）。
+    - max_cross_combos：(a,b) 组合基数上限，超限按 |cell 总变化| 降序保留整 cell。
+    - drilldown_enabled：递归下钻（对贡献 TOP 维值用新维度再切一刀，每层一次补取数，
+      仅在异动判定为 significant 时触发，避免对轻度波动过度分析）。
+    - max_drill_depth：下钻层数上限（每层一次 harness 取数，受预算约束）。
+    - plan_model_driven：下钻路径 LLM 规划优先（模型驱动，对齐 FR14）；无 LLM / 失败 /
+      返回非法动作时回落规则兜底（固定一层：贡献最大维值 + 声明顺序下一个维度）。
+    - advice_rag_enabled：行动建议接知识库（以「指标 + TOP 维值」调 retrieve_knowledge，
+      命中的口径/运营文档供答复组织建议；无命中/降级时保留模板建议，不阻断）。
+    """
+
+    enabled: bool = True
+    compare_mode: str = "period"
+    auto_fetch_dims: bool = True
+    max_auto_dims: int = 3
+    # ---- P2 ----
+    cross_enabled: bool = True
+    max_cross_combos: int = 500
+    drilldown_enabled: bool = True
+    max_drill_depth: int = 2
+    plan_model_driven: bool = True
+    advice_rag_enabled: bool = True
+    # ---- P3（2026-11-17，doc/归因分析优化方案.md §7）----
+    # factors_enabled：因子归因（逐因子替换法）。前提：metric 清单声明 factors 公式；
+    # 每个因子一次补取数（走 diagnose_fetch），未声明 / 取数失败即跳过，不阻断。
+    factors_enabled: bool = True
+    # tree_enabled：指标树归因（单层分解）。前提：清单声明 metrics_tree；
+    # 子指标各一次补取数，树缺失/取数失败逐项跳过。
+    tree_enabled: bool = True
+
+
 class AgentSettings(BaseModel):
     """Agent 主流程通用阈值。"""
 
@@ -596,6 +640,21 @@ class AgentSettings(BaseModel):
     # 模型上下文窗口大小（token）：上下文占比圆环的分母（当前模型的 max input tokens）。
     # 按实际接入模型调整（如 32k/64k/128k）；圆环口径 = 估算上下文 token / 该值。
     context_window_tokens: int = 32768
+
+
+class AnalysisSettings(BaseModel):
+    """分析模型工具库（2026-11-18 数据分析能力提升 P1，doc/数据分析能力提升方案.md）。
+
+    - enabled：总开关。关闭时 analyze_data 节点行为与现状**逐字一致**（stats + 二次分析
+      +「分布」关键词分桶），供线上回归兜底。
+    - model_driven：LLM 结构化输出规划分析模型（AnalysisPlan，P2 接入）；当前 P1 仅
+      关键词规则选模型，本开关预置（True 不改变 P1 行为）。
+    - max_steps：单轮最多执行的分析模型数（防止多步执行拖慢答复与撑大 trace）。
+    """
+
+    enabled: bool = True
+    model_driven: bool = True
+    max_steps: int = 3
 
 
 class PromptsSettings(BaseModel):
@@ -618,6 +677,8 @@ class ModelSettings(BaseModel):
 class Settings(BaseSettings):
     app: AppSettings = Field(default_factory=AppSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
+    # 归因分析增强（2026-11-12 P1：期间对比 + 异动前置 + 自动补维度）
+    diagnosis: DiagnosisSettings = Field(default_factory=DiagnosisSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     db: MySQLSettings = Field(default_factory=MySQLSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
@@ -685,6 +746,8 @@ class Settings(BaseSettings):
     cost: CostSettings = Field(default_factory=CostSettings)
     # 语义层定义来源（混合方案：YAML 基座 / DB 发布快照）
     semantic: SemanticSettings = Field(default_factory=SemanticSettings)
+    # 分析模型工具库（数据分析能力提升 P1）
+    analysis: AnalysisSettings = Field(default_factory=AnalysisSettings)
     # 提示词治理（PRD FR12：5 层 / 灰度 / 门禁 / A·B）
     prompts: PromptsSettings = Field(default_factory=PromptsSettings)
     # 模型管理（对话 LLM 配置入库；默认模型覆盖环境变量 DMF_LLM-* 生效）

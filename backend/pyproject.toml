@@ -49,6 +49,10 @@ rag = ["faiss-cpu>=1.8", "langchain-community>=0.3", "langchain-huggingface>=0.1
 milvus = ["pymilvus[milvus_lite]>=2.4"]
 # 文档加载（PDF 等）
 loaders = ["pypdf>=4.2"]
+# 统计分析加速与精确检验（2026-11 P3）：numpy 加速数值计算，scipy 提供精确 t 分布/检验。
+# **完全可选**：未安装时分析模型工具库自动降级为纯 Python 近似实现（compare 的置信区间
+# 用保守 t 临界值近似，regression 的正规方程仍走自实现高斯消元），行为不降级、只精度不同。
+stats = ["numpy>=1.26", "scipy>=1.11"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
@@ -68,4 +72,13 @@ target-version = "py310"
 
 [tool.ruff.lint]
 # 固定经典默认规则集（E4/E7/E9/F），避免 ruff 版本漂移引入 UP 等风格规则噪声
-select = ["E4", "E7", "E9", "F"]
+# C901 复杂度门槛：新增代码函数复杂度不得超过 15；存量超标函数记在下方 per-file-ignores 基线，
+# 改造到位后从基线删除对应文件，逐步收紧。
+select = ["E4", "E7", "E9", "F", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+# C901 存量基线（max-complexity=15 的真实超标函数，由 ruff 输出生成；重构后删除对应行）
+"dmf_agent/services/chat_service.py" = ["C901"]  # _astream_chat_impl 60（流式生成器，见注释）

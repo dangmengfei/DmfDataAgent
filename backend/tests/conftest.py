@@ -12,6 +12,9 @@ os.environ.setdefault("DMF_DB-ENABLED", "false")
 # 鉴权：默认关闭 -> get_current_user 返回合成 admin，既有接口用例无需令牌。
 # 鉴权相关用例（tests/test_auth.py）自行构造 auth.enabled=True 的独立 app/runtime。
 os.environ.setdefault("DMF_AUTH-ENABLED", "false")
+# 测试用默认管理员密码固定为 admin123，且直接赋值（不用 setdefault），
+# 确保开发机 backend/.env 里的随机口令不会让鉴权类用例登录失败。
+os.environ["DMF_AUTH-DEFAULT_ADMIN_PASSWORD"] = "admin123"
 # LLM：清空 -> 规则意图 + 模板答复（mock 模式）
 os.environ.setdefault("DMF_LLM-MODEL", "")
 os.environ.setdefault("DMF_LLM-BASE_URL", "")

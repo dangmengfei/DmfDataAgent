@@ -37,6 +37,63 @@ def _extract_elements(dsl: Dict[str, Any]) -> tuple[list[str], list[str], list[D
     return metrics, dimensions, filters
 
 
+async def _apply_permissions(deps, state, dsl):
+    """FR13 数据权限：加载上下文 + 审计 + enforce 剔除。
+    返回 (dsl, security, perm_ctx, row_scopes, denied_result, metrics_pre, dims_pre)。denied_result 非空表示被拦截。"""
+    # FR13 行权限下推上下文（enforce 时由授权加载填充；audit/off 时保持 None）
+    row_scopes = None
+    # FR13 数据权限（P5 加载 + P6 enforce）：从授权仓储加载用户/角色权限上下文，
+    # 审计越权风险；enforce 模式下剔除越权指标 / 下推行权限 / 过滤被禁维度列。
+    metrics_pre, dims_pre, filters_pre = _extract_elements(dsl)
+    security = getattr(deps, "security", None)
+    perm_ctx = None
+    if security is not None:
+        try:
+            perm_ctx = await security.build_permission_context(
+                user_id=state.get("user_id") or "",
+                tenant_id=state.get("tenant_id") or "",
+                role=state.get("user_role") or "",
+            )
+            await security.audit_permission_check(
+                perm_ctx,
+                metrics_pre,
+                dims_pre,
+                filters_pre,
+                session_id=state.get("session_id") or "",
+                round_id=state.get("round_id") or "",
+            )
+        except Exception:  # noqa: BLE001 - 权限上下文加载/审计失败不阻断取数
+            logger.warning("数据权限上下文加载/审计失败（跳过）", exc_info=True)
+
+    # FR13 P6 enforce：指标白名单剔除 + 行权限下推准备
+    if security is not None and perm_ctx is not None and security.permission_mode == "enforce":
+        allowed, denied = security.filter_metrics(perm_ctx, metrics_pre)
+        if denied:
+            logger.info("数据权限 enforce：剔除越权指标 %s", denied)
+            dsl = {**dsl, "metrics": allowed}
+            metrics_pre, dims_pre, filters_pre = _extract_elements(dsl)
+            if not allowed:
+                denied_list = ", ".join(sorted(denied))
+                message = (
+                    f"当前账号无权访问所请求的全部指标（被权限策略拦截：{denied_list}）。"
+                    "请联系管理员授予相应指标权限。"
+                )
+                return dsl, security, perm_ctx, row_scopes, {
+                    "query_result": {
+                        "columns": [],
+                        "rows": [],
+                        "mock": False,
+                        "error": message,
+                        "error_code": "E3003",
+                        "error_category": 3,
+                    }
+                }, metrics_pre, dims_pre
+        if perm_ctx.row_scopes:
+            row_scopes = perm_ctx.row_scopes
+
+    return dsl, security, perm_ctx, row_scopes, None, metrics_pre, dims_pre
+
+
 def build_execute_query_node(deps: AgentDeps):
     async def execute_query(state: AgentState) -> Dict[str, Any]:
         dsl = state.get("dsl") or {}
@@ -75,54 +132,9 @@ def build_execute_query_node(deps: AgentDeps):
                 )
             return await _raw_query()
 
-        # FR13 数据权限（P5 加载 + P6 enforce）：从授权仓储加载用户/角色权限上下文，
-        # 审计越权风险；enforce 模式下剔除越权指标 / 下推行权限 / 过滤被禁维度列。
-        metrics_pre, dims_pre, filters_pre = _extract_elements(dsl)
-        security = getattr(deps, "security", None)
-        perm_ctx = None
-        if security is not None:
-            try:
-                perm_ctx = await security.build_permission_context(
-                    user_id=state.get("user_id") or "",
-                    tenant_id=state.get("tenant_id") or "",
-                    role=state.get("user_role") or "",
-                )
-                await security.audit_permission_check(
-                    perm_ctx,
-                    metrics_pre,
-                    dims_pre,
-                    filters_pre,
-                    session_id=state.get("session_id") or "",
-                    round_id=state.get("round_id") or "",
-                )
-            except Exception:  # noqa: BLE001 - 权限上下文加载/审计失败不阻断取数
-                logger.warning("数据权限上下文加载/审计失败（跳过）", exc_info=True)
-
-        # FR13 P6 enforce：指标白名单剔除 + 行权限下推准备
-        if security is not None and perm_ctx is not None and security.permission_mode == "enforce":
-            allowed, denied = security.filter_metrics(perm_ctx, metrics_pre)
-            if denied:
-                logger.info("数据权限 enforce：剔除越权指标 %s", denied)
-                dsl = {**dsl, "metrics": allowed}
-                metrics_pre, dims_pre, filters_pre = _extract_elements(dsl)
-                if not allowed:
-                    denied_list = ", ".join(sorted(denied))
-                    message = (
-                        f"当前账号无权访问所请求的全部指标（被权限策略拦截：{denied_list}）。"
-                        "请联系管理员授予相应指标权限。"
-                    )
-                    return {
-                        "query_result": {
-                            "columns": [],
-                            "rows": [],
-                            "mock": False,
-                            "error": message,
-                            "error_code": "E3003",
-                            "error_category": 3,
-                        }
-                    }
-            if perm_ctx.row_scopes:
-                row_scopes = perm_ctx.row_scopes
+        dsl, security, perm_ctx, row_scopes, denied, metrics_pre, dims_pre = await _apply_permissions(deps, state, dsl)
+        if denied:
+            return denied
 
         # PRD FR6：数据源瞬时错误限次自愈（退避重查最多 datasource_max_retries 次）。
         # 分类为 DataSourceError 才重试；权限/编译等不可重试错误直接返回友好错误结果。

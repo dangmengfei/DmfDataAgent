@@ -261,6 +261,228 @@ def _detect_cycle(start: str, graph: Dict[str, Set[str]]) -> Optional[List[str]]
 # ---------------- 指标校验（六道闸） ----------------
 
 
+async def _gate_physical_columns(
+    defn: Dict[str, Any],
+    name: str,
+    *,
+    deep: bool,
+    layer: Optional[SemanticLayer],
+    engine: Any,
+    gates: List[GateResult],
+    problems: List[str],
+    warnings: List[str],
+) -> None:
+    """⑤ 物理列存在性（深度，best-effort）：通过 information_schema 校验指标依赖的物理列。"""
+    # ⑤ 物理列存在性（深度，best-effort）：通过 information_schema 校验指标依赖的
+    # 度量物理列是否真实存在；缺列报 problem（阻断发布），探查失败/无资源降级 warning。
+    if deep and engine is not None:
+        try:
+            if layer is None:
+                raise RuntimeError("未提供语义层，无法定位物理表/列")
+            m = layer.resolve_metric(name) if name else None
+            if m is None:
+                warnings.append("⑤物理列存在性：指标未注册到（合并）语义层，无法定位物理表/列")
+                gates.append(GateResult("physical_columns", "warning", "指标未注册，跳过"))
+            else:
+                required: Dict[str, set] = {}
+                for measure in layer.base_measures(name):
+                    owner = layer.manifest.measure_owner(measure)
+                    if owner is None:
+                        continue
+                    mexpr = owner.measure(measure).expr if owner.measure(measure) else measure
+                    for col in _extract_columns(mexpr):
+                        required.setdefault(owner.table, set()).add(col)
+                if not required:
+                    warnings.append("⑤物理列存在性：未能从指标定位到度量/物理列（跳过）")
+                    gates.append(GateResult("physical_columns", "warning", "无可用物理列，跳过"))
+                else:
+                    missing_all: List[str] = []
+                    for table, cols in required.items():
+                        schema, tname = _split_table_ref(table)
+                        sql = (
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = %s"
+                        )
+                        params: List[Any] = [tname]
+                        if schema:
+                            sql += " AND table_schema = %s"
+                            params.append(schema)
+                        res = await engine.executor.fetch(sql, tuple(params))
+                        have = {str(r[0]).lower() for r in res["rows"]}
+                        missing = [c for c in cols if c.lower() not in have]
+                        for c in missing:
+                            missing_all.append(f"{table}.{c}")
+                    if missing_all:
+                        problems.append(
+                            "⑤物理列存在性：以下列在物理表中不存在 -> " + "; ".join(missing_all)
+                        )
+                        gates.append(
+                            GateResult(
+                                "physical_columns", "problem",
+                                "缺失列：" + "; ".join(missing_all),
+                            )
+                        )
+                    else:
+                        gates.append(GateResult("physical_columns", "ok", "物理列均存在"))
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"⑤物理列存在性：探查失败，降级为 warning：{exc}")
+            gates.append(GateResult("physical_columns", "warning", f"探查失败：{exc}"))
+    else:
+        gates.append(GateResult("physical_columns", "warning", "非深度模式，跳过"))
+
+
+def _gate_dag(
+    metric_key: str,
+    all_metric_defs: Dict[str, Dict[str, Any]],
+    *,
+    gates: List[GateResult],
+    problems: List[str],
+) -> None:
+    """③ DAG 无环：指标引用图中不得存在循环依赖。"""
+    # ③ DAG 无环
+    try:
+        graph: Dict[str, Set[str]] = {}
+        for k, d in all_metric_defs.items():
+            graph[k] = _collect_metric_refs(d)
+        cycle = _detect_cycle(metric_key, graph)
+        if cycle:
+            problems.append(f"③DAG 无环：检测到循环依赖 -> {' -> '.join(cycle)}")
+            gates.append(
+                GateResult("dag", "problem", "循环依赖：" + " -> ".join(cycle))
+            )
+        else:
+            gates.append(GateResult("dag", "ok", "无环（拓扑可排序）"))
+    except Exception as exc:  # noqa: BLE001
+        problems.append(f"③DAG 无环：校验异常 {exc}")
+        gates.append(GateResult("dag", "problem", str(exc)))
+
+
+async def _gate_trial_run(
+    name: str,
+    *,
+    deep: bool,
+    layer: Optional[SemanticLayer],
+    engine: Any,
+    gates: List[GateResult],
+    problems: List[str],
+    warnings: List[str],
+) -> None:
+    """⑥ 试跑（深度，best-effort）：编译并真实执行 LIMIT 1 查询，验证端到端可取数。"""
+    # ⑥ 试跑（深度，best-effort）：编译并真实执行 LIMIT 1 查询，验证端到端可取数；
+    # 执行失败报 problem（阻断发布），未注册/无资源降级 warning。依赖 ④ 编译，若 ④ 已失败则跳过。
+    sql_gate = next((g for g in gates if g.gate == "sql_dryrun"), None)
+    if deep and engine is not None and not (sql_gate is not None and sql_gate.status == "problem"):
+        try:
+            if layer is None:
+                raise RuntimeError("未提供语义层，无法编译试跑")
+            tm = layer.resolve_metric(name) if name else None
+            if tm is None:
+                warnings.append("⑥试跑跳过：指标未在（合并）语义层注册")
+                gates.append(GateResult("trial_run", "warning", "指标未注册，跳过"))
+            else:
+                td = layer.time_dimension_name()
+                dsl = {
+                    "metrics": [name],
+                    "group_by": [td] if td else [],
+                    "time_range": {"granularity": "day"},
+                }
+                q = MetricQuery.from_dsl(dsl, layer)
+                compiled = engine.compile(q)
+                bounded = _with_limit1(compiled.sql)
+                res = await engine.executor.fetch(bounded)
+                gates.append(
+                    GateResult(
+                        "trial_run", "ok",
+                        f"试跑成功：返回 {res['row_count']} 行（样本截断）",
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"⑥试跑失败：{exc}")
+            gates.append(GateResult("trial_run", "problem", f"试跑失败：{exc}"))
+    elif deep and engine is not None and sql_gate is not None and sql_gate.status == "problem":
+        warnings.append("⑥试跑跳过：依赖的 ④ SQL dry-run 已失败")
+        gates.append(GateResult("trial_run", "warning", "依赖 ④ 编译失败，跳过"))
+    else:
+        gates.append(GateResult("trial_run", "warning", "非深度模式，跳过"))
+
+
+def _gate_sql_dryrun(
+    defn: Dict[str, Any],
+    *,
+    layer: Optional[SemanticLayer],
+    engine: Any,
+    gates: List[GateResult],
+    problems: List[str],
+    warnings: List[str],
+) -> None:
+    """④ SQL dry-run（best-effort）：指标编译为 SQL，验证语义层口径可落地。"""
+    # ④ SQL dry-run（best-effort）
+    if engine is not None and layer is not None:
+        name = str(defn.get("name") or "").strip()
+        metric = layer.resolve_metric(name) if name else None
+        if metric is None:
+            warnings.append(
+                "④SQL dry-run 跳过：指标未在运行态语义层注册"
+                "（定义尚未进入语义层；P3 热更新后可全量校验）"
+            )
+            gates.append(GateResult("sql_dryrun", "warning", "指标未在语义层，跳过编译"))
+        else:
+            try:
+                td = layer.time_dimension_name()
+                dsl = {
+                    "metrics": [name],
+                    "group_by": [td] if td else [],
+                    "time_range": {"granularity": "day"},
+                }
+                q = MetricQuery.from_dsl(dsl, layer)
+                compiled = engine.compile(q)
+                gates.append(
+                    GateResult(
+                        "sql_dryrun", "ok", f"编译通过：{compiled.sql[:200]}"
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"④SQL dry-run：编译失败 {exc}")
+                gates.append(GateResult("sql_dryrun", "problem", f"编译失败：{exc}"))
+    else:
+        warnings.append("④SQL dry-run 跳过：未提供引擎/语义层")
+        gates.append(GateResult("sql_dryrun", "warning", "无引擎，跳过编译"))
+
+
+def _gate_reference(
+    mtype: str,
+    tp: Dict[str, Any],
+    all_metric_defs: Dict[str, Dict[str, Any]],
+    measure_keys: Set[str],
+    *,
+    gates: List[GateResult],
+    problems: List[str],
+) -> None:
+    """② 引用完整性：指标引用的度量与指标必须存在。"""
+    # ② 引用完整性（依赖 ① 解析出的 mtype/tp）
+    try:
+        missing: List[str] = []
+        if mtype == "simple":
+            if str(tp.get("measure") or "") not in measure_keys:
+                missing.append(f"measure={tp.get('measure')}")
+        elif mtype == "ratio":
+            for k in (tp.get("numerator"), tp.get("denominator")):
+                if str(k or "") not in all_metric_defs:
+                    missing.append(f"{k}")
+        elif mtype == "derived":
+            for k in tp.get("metrics") or []:
+                if str(k or "") not in all_metric_defs:
+                    missing.append(f"{k}")
+        if missing:
+            problems.append(f"②引用完整性：引用不存在 -> {', '.join(missing)}")
+            gates.append(GateResult("reference", "problem", f"缺失引用：{missing}"))
+        else:
+            gates.append(GateResult("reference", "ok", "引用目标均存在"))
+    except Exception as exc:  # noqa: BLE001
+        problems.append(f"②引用完整性：校验异常 {exc}")
+        gates.append(GateResult("reference", "problem", str(exc)))
+
+
 async def validate_metric_definition(
     defn: Dict[str, Any],
     *,
@@ -319,172 +541,22 @@ async def validate_metric_definition(
         problems.append(f"①Schema：校验异常 {exc}")
         gates.append(GateResult("schema", "problem", str(exc)))
 
-    # ② 引用完整性（依赖 ① 解析出的 mtype/tp）
-    try:
-        missing: List[str] = []
-        if mtype == "simple":
-            if str(tp.get("measure") or "") not in measure_keys:
-                missing.append(f"measure={tp.get('measure')}")
-        elif mtype == "ratio":
-            for k in (tp.get("numerator"), tp.get("denominator")):
-                if str(k or "") not in all_metric_defs:
-                    missing.append(f"{k}")
-        elif mtype == "derived":
-            for k in tp.get("metrics") or []:
-                if str(k or "") not in all_metric_defs:
-                    missing.append(f"{k}")
-        if missing:
-            problems.append(f"②引用完整性：引用不存在 -> {', '.join(missing)}")
-            gates.append(GateResult("reference", "problem", f"缺失引用：{missing}"))
-        else:
-            gates.append(GateResult("reference", "ok", "引用目标均存在"))
-    except Exception as exc:  # noqa: BLE001
-        problems.append(f"②引用完整性：校验异常 {exc}")
-        gates.append(GateResult("reference", "problem", str(exc)))
-
-    # ③ DAG 无环
-    try:
-        graph: Dict[str, Set[str]] = {}
-        for k, d in all_metric_defs.items():
-            graph[k] = _collect_metric_refs(d)
-        cycle = _detect_cycle(metric_key, graph)
-        if cycle:
-            problems.append(f"③DAG 无环：检测到循环依赖 -> {' -> '.join(cycle)}")
-            gates.append(
-                GateResult("dag", "problem", "循环依赖：" + " -> ".join(cycle))
-            )
-        else:
-            gates.append(GateResult("dag", "ok", "无环（拓扑可排序）"))
-    except Exception as exc:  # noqa: BLE001
-        problems.append(f"③DAG 无环：校验异常 {exc}")
-        gates.append(GateResult("dag", "problem", str(exc)))
-
-    # ④ SQL dry-run（best-effort）
-    if engine is not None and layer is not None:
-        name = str(defn.get("name") or "").strip()
-        metric = layer.resolve_metric(name) if name else None
-        if metric is None:
-            warnings.append(
-                "④SQL dry-run 跳过：指标未在运行态语义层注册"
-                "（定义尚未进入语义层；P3 热更新后可全量校验）"
-            )
-            gates.append(GateResult("sql_dryrun", "warning", "指标未在语义层，跳过编译"))
-        else:
-            try:
-                td = layer.time_dimension_name()
-                dsl = {
-                    "metrics": [name],
-                    "group_by": [td] if td else [],
-                    "time_range": {"granularity": "day"},
-                }
-                q = MetricQuery.from_dsl(dsl, layer)
-                compiled = engine.compile(q)
-                gates.append(
-                    GateResult(
-                        "sql_dryrun", "ok", f"编译通过：{compiled.sql[:200]}"
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001
-                problems.append(f"④SQL dry-run：编译失败 {exc}")
-                gates.append(GateResult("sql_dryrun", "problem", f"编译失败：{exc}"))
-    else:
-        warnings.append("④SQL dry-run 跳过：未提供引擎/语义层")
-        gates.append(GateResult("sql_dryrun", "warning", "无引擎，跳过编译"))
-
-    # ⑤ 物理列存在性（深度，best-effort）：通过 information_schema 校验指标依赖的
-    # 度量物理列是否真实存在；缺列报 problem（阻断发布），探查失败/无资源降级 warning。
-    if deep and engine is not None:
-        try:
-            if layer is None:
-                raise RuntimeError("未提供语义层，无法定位物理表/列")
-            m = layer.resolve_metric(name) if name else None
-            if m is None:
-                warnings.append("⑤物理列存在性：指标未注册到（合并）语义层，无法定位物理表/列")
-                gates.append(GateResult("physical_columns", "warning", "指标未注册，跳过"))
-            else:
-                required: Dict[str, set] = {}
-                for measure in layer.base_measures(name):
-                    owner = layer.manifest.measure_owner(measure)
-                    if owner is None:
-                        continue
-                    mexpr = owner.measure(measure).expr if owner.measure(measure) else measure
-                    for col in _extract_columns(mexpr):
-                        required.setdefault(owner.table, set()).add(col)
-                if not required:
-                    warnings.append("⑤物理列存在性：未能从指标定位到度量/物理列（跳过）")
-                    gates.append(GateResult("physical_columns", "warning", "无可用物理列，跳过"))
-                else:
-                    missing_all: List[str] = []
-                    for table, cols in required.items():
-                        schema, tname = _split_table_ref(table)
-                        sql = (
-                            "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_name = %s"
-                        )
-                        params: List[Any] = [tname]
-                        if schema:
-                            sql += " AND table_schema = %s"
-                            params.append(schema)
-                        res = await engine.executor.fetch(sql, tuple(params))
-                        have = {str(r[0]).lower() for r in res["rows"]}
-                        missing = [c for c in cols if c.lower() not in have]
-                        for c in missing:
-                            missing_all.append(f"{table}.{c}")
-                    if missing_all:
-                        problems.append(
-                            "⑤物理列存在性：以下列在物理表中不存在 -> " + "; ".join(missing_all)
-                        )
-                        gates.append(
-                            GateResult(
-                                "physical_columns", "problem",
-                                "缺失列：" + "; ".join(missing_all),
-                            )
-                        )
-                    else:
-                        gates.append(GateResult("physical_columns", "ok", "物理列均存在"))
-        except Exception as exc:  # noqa: BLE001
-            warnings.append(f"⑤物理列存在性：探查失败，降级为 warning：{exc}")
-            gates.append(GateResult("physical_columns", "warning", f"探查失败：{exc}"))
-    else:
-        gates.append(GateResult("physical_columns", "warning", "非深度模式，跳过"))
-
-    # ⑥ 试跑（深度，best-effort）：编译并真实执行 LIMIT 1 查询，验证端到端可取数；
-    # 执行失败报 problem（阻断发布），未注册/无资源降级 warning。依赖 ④ 编译，若 ④ 已失败则跳过。
-    sql_gate = next((g for g in gates if g.gate == "sql_dryrun"), None)
-    if deep and engine is not None and not (sql_gate is not None and sql_gate.status == "problem"):
-        try:
-            if layer is None:
-                raise RuntimeError("未提供语义层，无法编译试跑")
-            tm = layer.resolve_metric(name) if name else None
-            if tm is None:
-                warnings.append("⑥试跑跳过：指标未在（合并）语义层注册")
-                gates.append(GateResult("trial_run", "warning", "指标未注册，跳过"))
-            else:
-                td = layer.time_dimension_name()
-                dsl = {
-                    "metrics": [name],
-                    "group_by": [td] if td else [],
-                    "time_range": {"granularity": "day"},
-                }
-                q = MetricQuery.from_dsl(dsl, layer)
-                compiled = engine.compile(q)
-                bounded = _with_limit1(compiled.sql)
-                res = await engine.executor.fetch(bounded)
-                gates.append(
-                    GateResult(
-                        "trial_run", "ok",
-                        f"试跑成功：返回 {res['row_count']} 行（样本截断）",
-                    )
-                )
-        except Exception as exc:  # noqa: BLE001
-            problems.append(f"⑥试跑失败：{exc}")
-            gates.append(GateResult("trial_run", "problem", f"试跑失败：{exc}"))
-    elif deep and engine is not None and sql_gate is not None and sql_gate.status == "problem":
-        warnings.append("⑥试跑跳过：依赖的 ④ SQL dry-run 已失败")
-        gates.append(GateResult("trial_run", "warning", "依赖 ④ 编译失败，跳过"))
-    else:
-        gates.append(GateResult("trial_run", "warning", "非深度模式，跳过"))
-
+    _gate_reference(
+        mtype, tp, all_metric_defs, measure_keys, gates=gates, problems=problems,
+    )
+    _gate_dag(metric_key, all_metric_defs, gates=gates, problems=problems)
+    _gate_sql_dryrun(
+        defn, layer=layer, engine=engine,
+        gates=gates, problems=problems, warnings=warnings,
+    )
+    await _gate_physical_columns(
+        defn, name, deep=deep, layer=layer, engine=engine,
+        gates=gates, problems=problems, warnings=warnings,
+    )
+    await _gate_trial_run(
+        name, deep=deep, layer=layer, engine=engine,
+        gates=gates, problems=problems, warnings=warnings,
+    )
     return ValidationResult(
         passed=len(problems) == 0,
         problems=problems,

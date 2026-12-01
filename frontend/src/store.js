@@ -233,7 +233,14 @@ export const store = reactive({
       rankScope: 'global'      // 排名范围：global 全局 | group 组内（按时间周期分别排名）
     },
     compile: null,             // { sql, columns, group_columns, metric_columns, models, engine }
-    run: null                  // { columns, rows, sql?, row_count, elapsed_ms, error? }
+    run: null,                 // { columns, rows, sql?, row_count, elapsed_ms, error? }
+    // ---- 分析模型试算（2026-11 P3）：对最近一次查询结果运行分析模型 ----
+    analysisModels: [],        // [{ name, description, input_schema }]（GET /analysis/models）
+    analysisModel: '',         // 当前选中的模型名
+    analysisParams: '{}',      // 模型参数（JSON 文本）
+    analysisResult: null,      // AnalysisResult：{ ok, model, summary, data, insight_lines, warnings, error }
+    analysisLoading: false,
+    analysisError: ''
   }
 })
 
@@ -877,6 +884,7 @@ export async function send(question, opts = {}) {
         }
         msg.viz = vizFromNodeTrace(t)
         msg.sqlInfo = sqlInfoFromNodeTrace(t)
+        msg.diagnosisMeta = diagnosisMetaFromTrace(t)
         msg.stages = stagesFromNodeTrace(t)
         msg.otel = t.otel || null
         msg.elapsedMs = t.elapsed_ms != null ? t.elapsed_ms : null
@@ -1264,7 +1272,165 @@ function vizFromNodeTrace(t) {
       series: [{ name: '数量', data: dist.bins.map((b) => b.count) }]
     })
   }
+  // 分析模型结果图表（2026-11-18 P1）：analysis.results[].data 为确定性绘图 spec，前端只画
+  for (const ar of (t.analysis && t.analysis.results) || []) {
+    if (!ar || !ar.ok || !ar.data) continue
+    const d = ar.data
+    if (d.type === 'trend' && Array.isArray(d.values) && d.values.length) {
+      const x = d.values.map((_, i) => `第${i + 1}期`)
+      const series = [{ name: d.metric || '值', data: d.values }]
+      if (Array.isArray(d.moving_average)) series.push({ name: '移动平均', data: d.moving_average })
+      viz.push({ type: 'line', title: `${d.metric || ''} 趋势`, x, series })
+    } else if (d.type === 'pareto' && Array.isArray(d.items) && d.items.length) {
+      viz.push({
+        type: 'pareto',
+        title: `${d.metric} 帕累托（按 ${d.dimension}）`,
+        x: d.items.map((it) => String(it.value)),
+        series: [
+          { name: d.metric || '值', data: d.items.map((it) => it.amount) },
+          { name: '累计占比%', data: d.items.map((it) => Math.round(it.cumulative_share * 10000) / 100) }
+        ],
+        threshold: d.threshold
+      })
+    } else if (d.type === 'distribution' && Array.isArray(d.bins) && d.bins.length) {
+      viz.push({
+        type: 'bar',
+        title: `${d.metric} 分布`,
+        x: d.bins.map((b) => b.label),
+        series: [{ name: '数量', data: d.bins.map((b) => b.count) }]
+      })
+    } else if (d.type === 'anomaly' && Array.isArray(d.values) && d.values.length) {
+      viz.push({
+        type: 'bar',
+        title: `${d.metric} 异动检测`,
+        positive_negative: false,
+        x: d.values.map((_, i) => `第${i + 1}期`),
+        series: [
+          {
+            name: d.metric || '值',
+            data: d.values,
+            mark_points: (d.outliers || []).map((o) => o.index)
+          }
+        ]
+      })
+    } else if (d.type === 'forecast' && Array.isArray(d.forecast) && d.forecast.length) {
+      // 预测：历史 + 估算（虚线延伸），title 带「估算」标注
+      const hist = Array.isArray(d.history) ? d.history : []
+      const x = [...hist.map((_, i) => `第${i + 1}期`), ...d.forecast.map((_, i) => `预测${i + 1}`)]
+      const histSeries = [...hist, ...d.forecast.map(() => null)]
+      const fcSeries = [...hist.map((v, i) => (i === hist.length - 1 ? v : null)), ...d.forecast]
+      viz.push({
+        type: 'line',
+        title: `${d.metric} 预测（估算）`,
+        x,
+        series: [
+          { name: '历史', data: histSeries },
+          { name: '估算', data: fcSeries, dashed: true }
+        ]
+      })
+    } else if (d.type === 'funnel' && Array.isArray(d.steps) && d.steps.length) {
+      viz.push({
+        type: 'bar',
+        title: `漏斗转化（末步 ${(d.end_rate * 100).toFixed(1)}%）`,
+        x: d.steps.map((s) => s.step),
+        series: [{ name: d.metric || '规模', data: d.steps.map((s) => s.value) }]
+      })
+    } else if (d.type === 'regression' && Array.isArray(d.factors) && d.factors.length) {
+      // 回归重要性：横向条形图用 bar + 倒序（ECharts 类目轴从下往上）
+      const sorted = [...d.factors].slice(0, 8).reverse()
+      viz.push({
+        type: 'bar',
+        title: `${d.target} 驱动回归（R²=${d.r2}）`,
+        x: sorted.map((f) => f.factor),
+        series: [{ name: '标准化重要性', data: sorted.map((f) => f.importance) }]
+      })
+    } else if (d.type === 'correlation' && d.metrics && d.matrix) {
+      // 相关性热力图（2026-11 P3）：矩阵 -> [xIdx, yIdx, r] 三元组
+      const ms = d.metrics
+      const points = []
+      for (let xi = 0; xi < ms.length; xi++) {
+        for (let yi = 0; yi < ms.length; yi++) {
+          const v = d.matrix[ms[xi]] && d.matrix[ms[xi]][ms[yi]]
+          if (typeof v === 'number' && isFinite(v)) points.push([xi, yi, v])
+        }
+      }
+      if (points.length) {
+        viz.push({
+          type: 'heatmap',
+          title: `指标相关性（${d.method}，n=${d.n}）`,
+          x: ms,
+          y: ms,
+          points
+        })
+      }
+    }
+  }
   return viz
+}
+
+/* 归因徽标数据：本轮归因的对比口径与异动判定（node_trace.diagnosis，2026-11-12 P1）。
+ * 只做确定性抽取；未发生归因（无 diagnosis / 未成功）时返回 null，不渲染徽标。 */
+function diagnosisMetaFromTrace(t) {
+  const d = t && t.diagnosis
+  if (!d || typeof d !== 'object') return null
+  if (!d.ok) {
+    return d.message ? { failed: true, message: String(d.message), warnings: d.warnings || [] } : null
+  }
+  const period = (d.change && d.change.period) || {}
+  const cross = d.cross && Array.isArray(d.cross.cells) ? d.cross : null
+  const drilldown = Array.isArray(d.drilldown) ? d.drilldown : []
+  return {
+    failed: false,
+    compareMode: d.compare_mode || '',
+    metric: d.metric || '',
+    anomaly: d.anomaly || null,
+    period: {
+      curr: period.curr_start ? `${period.curr_start}~${period.curr_end}` : '',
+      prev: period.prev_start ? `${period.prev_start}~${period.prev_end}` : ''
+    },
+    addedCount: (d.added_members || []).length,
+    removedCount: (d.removed_members || []).length,
+    skipped: d.skipped_dimensions || [],
+    /* P2：两维交叉矩阵与递归下钻路径 */
+    cross: cross
+      ? {
+          dimA: cross.dim_a || '',
+          dimB: cross.dim_b || '',
+          truncated: !!cross.truncated,
+          totalCombos: cross.total_combos || 0,
+          cells: (cross.cells || []).map((c) => ({
+            value: c.dim_a_value,
+            change: c.change_value,
+            children: (c.children || []).map((ch) => ({
+              value: ch.dim_value,
+              change: ch.change_value,
+              presence: ch.presence || 'kept'
+            }))
+          }))
+        }
+      : null,
+    drilldown: drilldown.map((n) => ({
+      parentDim: n.parent_dim || '',
+      parentValue: n.parent_value,
+      parentChange: n.parent_change,
+      dim: n.dim || '',
+      reason: n.reason || '',
+      children: (n.children || []).map((c) => ({
+        value: c.dim_value,
+        change: c.change_value,
+        presence: c.presence || 'kept'
+      }))
+    })),
+    adviceCount: (d.advice_docs || []).length,
+    /* 多指标联合归因：次要指标归因与方向关系 */
+    relations: (d.metric_relations || []).map((r) => ({
+      metric: r.metric,
+      change: r.change_value,
+      relation: r.relation || ''
+    })),
+    secondaryCount: (d.per_metric || []).filter((e) => e && e.ok).length,
+    warnings: d.warnings || []
+  }
 }
 
 /* 从 node_trace 提取「本轮执行的 SQL + 结果元信息」（查 SQL 面板用）。
@@ -1306,6 +1472,7 @@ function msgFromServer(m) {
     intentMeta: t.intent ? { intent: t.intent, confidence: null, source: '' } : null,
     viz: vizFromNodeTrace(t),
     sqlInfo: sqlInfoFromNodeTrace(t),
+    diagnosisMeta: diagnosisMetaFromTrace(t),
     trace: traceFromNodeTrace(t),
     rewriteMeta: rewriteMetaFromTrace(t, ''),
     timeExtract: null,
@@ -1579,6 +1746,57 @@ export async function runSemanticQuery() {
     s.error = e.message || String(e)
   } finally {
     s.loadingRun = false
+  }
+}
+
+/* ---- 分析模型试算（2026-11 P3）：对最近一次查询结果运行指定分析模型 ----
+ * 纯确定性计算（后端 Python 算），前端只传结果集与参数、只展示结论。 */
+export async function loadAnalysisModels() {
+  const s = store.semExp
+  try {
+    const res = await api.fetchAnalysisModels()
+    s.analysisModels = res.models || []
+    if (!s.analysisModel && s.analysisModels.length) {
+      s.analysisModel = s.analysisModels[0].name
+    }
+  } catch (e) {
+    s.analysisError = e.message || String(e)
+  }
+}
+
+export async function runAnalysisTrial() {
+  const s = store.semExp
+  if (!s.run || !s.run.rows || !s.run.rows.length) {
+    s.analysisError = '请先执行一次查询（试算基于查询结果）'
+    return
+  }
+  if (!s.analysisModel) {
+    s.analysisError = '请选择分析模型'
+    return
+  }
+  let params = {}
+  const raw = (s.analysisParams || '').trim()
+  if (raw) {
+    try {
+      params = JSON.parse(raw)
+    } catch (e) {
+      s.analysisError = '参数需为合法 JSON：' + (e.message || e)
+      return
+    }
+  }
+  s.analysisLoading = true
+  s.analysisError = ''
+  s.analysisResult = null
+  try {
+    const res = await api.runAnalysisOnce(s.analysisModel, s.run, params)
+    s.analysisResult = res
+    if (res && res.ok === false) {
+      s.analysisError = res.error || '分析未完成'
+    }
+  } catch (e) {
+    s.analysisError = e.message || String(e)
+  } finally {
+    s.analysisLoading = false
   }
 }
 

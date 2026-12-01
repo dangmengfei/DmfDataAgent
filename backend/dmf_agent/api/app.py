@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from dmf_agent import __version__
 from dmf_agent.agents.metric_agent import AgentDeps, build_metric_agent_graph
 from dmf_agent.api.routers import (
+    analysis,
     audit,
     auth as auth_router,
     chat,
@@ -140,27 +141,8 @@ async def model_watchdog(registry: ModelRegistry, interval: float) -> None:
             logger.warning("模型生效覆盖探活失败（保留上次）：%s", exc)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    settings = get_settings()
-    logging.basicConfig(
-        level=logging.DEBUG if settings.app.debug else logging.INFO,
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
-
-    # 1. 数据层（MySQL / 内存降级）
-    db = build_database(settings)
-    await db.initialize(settings)
-
-    # 1a. 模型管理注册表：对话 LLM 配置 CRUD + 连接测试 + 运行时生效覆盖。
-    #     启动时先把库内默认模型解析成生效覆盖（无默认模型 -> 回落环境变量 DMF_LLM-*），
-    #     之后管理面变更即时 refresh，多实例由下方 model_task 周期收敛。
-    #     随后做一次「env → 库」引导：env 配了 LLM 且库内无默认时，把当前生效模型
-    #     落成库内默认模型（幂等，一次性迁移；之后可从 env 移除 DMF_LLM-*，见 seed_from_env）。
-    model_registry = ModelRegistry(db.llm_config_store)
-    await model_registry.refresh()
-    await model_registry.seed_from_env(settings.llm)
-
+async def _bootstrap_auth(db, settings) -> None:
+    """认证引导：首次启动创建默认租户+管理员、角色种子；失败不阻断启动。"""
     # 1b. 认证引导：首次启动无任何用户时创建默认租户 + 管理员（可 DMF_AUTH-* 配置）
     #     此时 SecurityCoordinator 尚未构造，用直连 audit sink 的临时审计器留痕。
     from dmf_agent.security.auditor import AuditLogger
@@ -201,6 +183,9 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001 - 种子失败不阻断服务启动（列表回落静态）
         logger.warning("内置角色种子导入失败（跳过）：%s", exc)
 
+
+def _build_rag(db, settings):
+    """RAG 检索装配：向量库 + 重排 + 混合检索器。返回 (vector_store, reranker, retriever, cant_dict, rag_backend)。"""
     # 2. RAG 检索（BM25 + 向量混合；Embedding 未配置时纯 BM25，知识问答离线可用）
     #    维度/维值黑话（老 candidates_cant）：由内置常量 DEFAULT_CANT_DICT 提供，
     #    已由新的三级 slang_entries 表统一取代其"可维护"职责（旧 cant_entries 表已删除，见迁移 0011）。
@@ -219,6 +204,34 @@ async def lifespan(app: FastAPI):
         kb_repo=db.knowledge_base_repo,
     )
     rag_backend = "hybrid" if vector_store else "bm25"
+
+    return vector_store, reranker, retriever, cant_dict, rag_backend
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    logging.basicConfig(
+        level=logging.DEBUG if settings.app.debug else logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
+    # 1. 数据层（MySQL / 内存降级）
+    db = build_database(settings)
+    await db.initialize(settings)
+
+    # 1a. 模型管理注册表：对话 LLM 配置 CRUD + 连接测试 + 运行时生效覆盖。
+    #     启动时先把库内默认模型解析成生效覆盖（无默认模型 -> 回落环境变量 DMF_LLM-*），
+    #     之后管理面变更即时 refresh，多实例由下方 model_task 周期收敛。
+    #     随后做一次「env → 库」引导：env 配了 LLM 且库内无默认时，把当前生效模型
+    #     落成库内默认模型（幂等，一次性迁移；之后可从 env 移除 DMF_LLM-*，见 seed_from_env）。
+    model_registry = ModelRegistry(db.llm_config_store)
+    await model_registry.refresh()
+    await model_registry.seed_from_env(settings.llm)
+
+    await _bootstrap_auth(db, settings)
+
+    vector_store, reranker, retriever, cant_dict, rag_backend = _build_rag(db, settings)
 
     # 3. 语义层（MetricFlow 规范）+ MetricFlow 语义引擎（编译 SQL -> StarRocks 取数）
     #    混合方案：YAML 基座（manifest.d 多层目录）或 DB 发布快照
@@ -560,6 +573,12 @@ async def lifespan(app: FastAPI):
     # 跨进程缓存失效监听（无 Redis 时 start() 内部自动跳过）
     await semantic_scope.start()
     yield
+    await _shutdown(db, dict_refresh, semantic_scope, starrocks_client,
+                    datasource_task, embedding_task, model_task)
+
+
+async def _shutdown(db, dict_refresh, semantic_scope, starrocks_client, datasource_task, embedding_task, model_task) -> None:
+    """优雅关闭：取消后台任务、停止口径刷新与失效监听、关闭连接池与数据库。"""
     if datasource_task is not None:
         datasource_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -625,6 +644,8 @@ def create_app() -> FastAPI:
     app.include_router(knowledge.router, prefix="/api/v1", tags=["knowledge"], dependencies=protected)
     # 指标检索（语义层）：/metrics 列表 + /metrics/{code} 详情，供前端指标选择。
     app.include_router(metrics.router, prefix="/api/v1", tags=["metrics"], dependencies=protected)
+    # 分析模型试算（数据分析能力提升 P1）：/analysis/models、/analysis/run
+    app.include_router(analysis.router, prefix="/api/v1", tags=["analysis"], dependencies=protected)
     # 语义层只读面：指标/维度目录、清单概览、数据源探针、SQL 编译试算与查询执行（前端语义浏览器）。
     app.include_router(semantic.router, prefix="/api/v1", tags=["semantic"], dependencies=protected)
     # 语义注册中心治理：模型/指标/维度/度量 CRUD，快照起草-提交-审批-发布、热更新、租户 overlay 编辑。

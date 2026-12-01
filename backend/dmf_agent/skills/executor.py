@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 from dmf_agent.analysis import compute_distribution, compute_stats, format_distribution
 from dmf_agent.harness import HarnessContext, HarnessState
 from dmf_agent.skills.package import (
+    SKIPPED_STEP,
     SkillPackage,
     resolve_template,
     unknown_tools,
@@ -35,6 +36,7 @@ _FALLBACK_ALLOWED_TOOLS = [
     "execute_query",
     "retrieve_knowledge",
     "analyze_data",
+    "run_analysis",
     "mcp_tool",
     "run_skill_script",
 ]
@@ -151,6 +153,12 @@ class SkillExecutor:
                         "error": str(exc),
                     }
                 )
+                if getattr(step, "optional", False):
+                    # 可选步骤失败 -> 跳过并继续（记 trace error，不中止整包）；
+                    # 该步无结果产出：哨兵使后续 ${steps.N.result} 引用解析失败、占位符原样保留，
+                    # 由下游参数 Schema 校验报错，而不是把 None 静默喂给下一步
+                    step_results.append(SKIPPED_STEP)
+                    continue
                 return {
                     "ok": False,
                     "skill": pkg.name,
@@ -208,6 +216,42 @@ class SkillExecutor:
             return await _raw()
         return await self._harness.invoke(tool, arguments, ctx, state, _raw)
 
+    async def _run_script_tool(self, arguments: Dict[str, Any], pkg_dir: str) -> Dict[str, Any]:
+        """run_skill_script 工具：执行包内脚本（需落盘包目录）。"""
+        if not self._script_enabled:
+            raise RuntimeError("skill 脚本执行已被禁用（DMF_SKILL-SCRIPT_ENABLED=false）")
+        if self._script_runner is None:
+            raise RuntimeError("脚本执行器未装配，无法执行包内脚本")
+        if not pkg_dir:
+            raise RuntimeError("该 skill 没有落盘包目录，无法执行包内脚本（请以 ZIP 整包上传）")
+        result = await self._script_runner.run(
+            str(arguments.get("script") or ""),
+            arguments.get("args") or [],
+            cwd=pkg_dir,
+        )
+        if not result.get("ok"):
+            raise RuntimeError(result.get("message") or "脚本执行失败")
+        return result
+
+    def _run_analysis_tool(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """run_analysis 工具：分析模型统一入口。"""
+        # 分析模型统一入口（2026-11-18 P1）：模型名 + 参数 + 上一步 query_result
+        from dmf_agent.analysis.tools import run_analysis
+
+        qr = arguments.get("query_result")
+        if not isinstance(qr, dict):
+            # 步骤间传递约定：上一步 execute_query 的返回即 query_result
+            raise RuntimeError(
+                "run_analysis 需要上一步的 query_result（对象；通常由 execute_query 步骤产出）"
+            )
+        result = run_analysis(
+            qr,
+            str(arguments.get("model") or ""),
+            arguments.get("params") or {},
+            registry=self._harness.registry if self._harness is not None else None,
+        )
+        return result.to_dict()
+
     async def _dispatch(
         self, tool: str, arguments: Dict[str, Any], skill_body: str = "", pkg_dir: str = ""
     ) -> Dict[str, Any]:
@@ -235,6 +279,9 @@ class SkillExecutor:
                     out["distribution"] = dist
             return out
 
+        if tool == "run_analysis":
+            return self._run_analysis_tool(arguments)
+
         if tool == "mcp_tool":
             if self._plugin_registry is None:
                 raise RuntimeError("plugin_registry 未装配，无法调用 MCP")
@@ -245,20 +292,7 @@ class SkillExecutor:
             )
 
         if tool == "run_skill_script":
-            if not self._script_enabled:
-                raise RuntimeError("skill 脚本执行已被禁用（DMF_SKILL-SCRIPT_ENABLED=false）")
-            if self._script_runner is None:
-                raise RuntimeError("脚本执行器未装配，无法执行包内脚本")
-            if not pkg_dir:
-                raise RuntimeError("该 skill 没有落盘包目录，无法执行包内脚本（请以 ZIP 整包上传）")
-            result = await self._script_runner.run(
-                str(arguments.get("script") or ""),
-                arguments.get("args") or [],
-                cwd=pkg_dir,
-            )
-            if not result.get("ok"):
-                raise RuntimeError(result.get("message") or "脚本执行失败")
-            return result
+            return await self._run_script_tool(arguments, pkg_dir)
 
         raise RuntimeError(f"未支持的工具：{tool}")
 
@@ -283,7 +317,9 @@ class SkillExecutor:
                     "steps": [
                         {"tool": t["tool"], "summary": t.get("summary", "")} for t in trace
                     ],
-                    "results": [_truncate(r) for r in step_results],
+                    "results": [
+                        None if r is SKIPPED_STEP else _truncate(r) for r in step_results
+                    ],
                 }
                 resp = await llm.ainvoke(
                     [

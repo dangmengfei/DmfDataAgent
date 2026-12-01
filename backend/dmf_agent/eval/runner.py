@@ -41,21 +41,33 @@ class EvalResult:
     actual_intent: str = ""
     actual_metrics: List[str] = field(default_factory=list)
     actual_skills: List[str] = field(default_factory=list)
+    # 分析模型断言（2026-11-19 P2）：expected_models 为空时恒 True（不计失败）
+    models_ok: bool = True
+    actual_models: List[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
-        return self.intent_ok and self.metrics_ok and self.skills_ok
+        return self.intent_ok and self.metrics_ok and self.skills_ok and self.models_ok
 
 
-def build_eval_deps(settings: Optional[Settings] = None) -> AgentDeps:
-    """评测用依赖（语义层 + 召回器 + 经验库），真实 LLM 配置后同样可用。"""
+def build_eval_deps(
+    settings: Optional[Settings] = None,
+    metric_engine: Optional[Any] = None,
+) -> AgentDeps:
+    """评测用依赖（语义层 + 召回器 + 经验库），真实 LLM 配置后同样可用。
+
+    metric_engine：默认用真实 MetricFlowEngine（配 StarRocks 后做真实回归）；
+    离线评测 / 单测传入 ``FakeMetricEngine``（tests/fakes.py，同契约替身）——
+    分析模型断言（expected_models）依赖取数成功，真实引擎在评测环境不可达时
+    analysis.results 恒为空。
+    """
     s = settings or get_settings()
     layer = SemanticLayer()
     return AgentDeps(
         settings=s,
         get_chat_model=lambda: get_chat_model(s),
         semantic_layer=layer,
-        metric_engine=MetricFlowEngine(layer, StarRocksClient(s.effective_starrocks)),
+        metric_engine=metric_engine or MetricFlowEngine(layer, StarRocksClient(s.effective_starrocks)),
         recaller=MetricRecaller(s.recall),
         dim_recaller=DimensionRecaller(s.recall),
         filter_recaller=FilterRecaller(s.recall),
@@ -76,6 +88,10 @@ async def run_case(graph, case: EvalCase) -> EvalResult:
     elements = result.get("query_elements") or {}
     actual_metrics = elements.get("metrics") or []
     actual_skills = result.get("skills") or []
+    # 分析模型断言（子集匹配：analysis.results 中至少包含期望模型；未期望时恒 True）
+    analysis_results = (result.get("analysis") or {}).get("results") or []
+    actual_models = [str(r.get("model") or "") for r in analysis_results if isinstance(r, dict)]
+    models_ok = all(m in actual_models for m in (case.expected_models or []))
     return EvalResult(
         case=case,
         intent_ok=actual_intent == case.expected_intent,
@@ -84,15 +100,22 @@ async def run_case(graph, case: EvalCase) -> EvalResult:
         actual_intent=actual_intent,
         actual_metrics=actual_metrics,
         actual_skills=actual_skills,
+        models_ok=models_ok,
+        actual_models=actual_models,
     )
 
 
 async def run_suite(
-    cases: Optional[List[EvalCase]] = None, deps: Optional[AgentDeps] = None
+    cases: Optional[List[EvalCase]] = None,
+    deps: Optional[AgentDeps] = None,
+    metric_engine: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """跑完整组用例，返回 {total, passed, accuracy, results}。"""
+    """跑完整组用例，返回 {total, passed, accuracy, results}。
+
+    metric_engine：离线评测传 ``FakeMetricEngine``（见 build_eval_deps 说明）。
+    """
     cases = cases if cases is not None else DEFAULT_CASES
-    graph = build_metric_agent_graph(deps or build_eval_deps())
+    graph = build_metric_agent_graph(deps or build_eval_deps(metric_engine=metric_engine))
     results = [await run_case(graph, c) for c in cases]
     passed = sum(1 for r in results if r.passed)
     return {
@@ -124,6 +147,7 @@ def save_scores_to_json(
                     "actual_intent": r.actual_intent,
                     "actual_metrics": r.actual_metrics,
                     "actual_skills": r.actual_skills,
+                    "actual_models": r.actual_models,
                 }
                 for r in report["results"]
             ],

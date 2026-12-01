@@ -1,0 +1,27 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# 示例底表造数产物（可由 deploy/starrocks/seed_dws.py 随时重建，不入库）
+deploy/starrocks/dws_seed.sql
+doc_dmf/
+doc/
+CLAUDE.md
+MIGRATION.md
+.playwright-cli/
+.pytest_tmp/
+.claude/
+.workbuddy/
+embedding-service/dist/
+# 样例 skill 包打包产物（examples/skills/package.sh 生成，可随时重建）
+examples/skills/dist/
+
+# 前端构建产物（npm run build 生成，部署前重新构建，不入库）
+frontend/dist/
+# embedding-service 整目录不入库（独立服务，按需单独管理）
+embedding-service/

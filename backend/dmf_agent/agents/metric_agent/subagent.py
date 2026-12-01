@@ -253,8 +253,8 @@ async def dispatch_subtasks(
                 if tracer is not None:
                     try:
                         tracer.finish()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001 - 观测收尾失败不影响子任务结果
+                        logger.warning("子任务 trace 收尾失败，已忽略：%s", exc)
 
         async with semaphore:
             results[idx] = await _bound()

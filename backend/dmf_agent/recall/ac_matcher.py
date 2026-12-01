@@ -29,15 +29,8 @@ def _build_automaton(words: List[str]):
     return automaton
 
 
-def max_match_words(query: str, vocab: List[str]) -> List[str]:
-    """返回 vocab 中在 query 里出现、且未被其他词在同一位置包含的词。
-
-    迁移自老系统 maximum_match_word（不含英文数字掩码简化版）：
-    先做最大匹配去重（同位置被更长词包含的词剔除），再对剩余词按出现顺序去重。
-    """
-    if not vocab or not query:
-        return []
-
+def _match_with_positions(query: str, vocab: List[str]) -> tuple:
+    """匹配阶段：AC 自动机优先，不可用时朴素遍历。返回 (matched, positions)。"""
     if _HAS_AC:
         automaton = _build_automaton(list(dict.fromkeys(vocab)))
         matched = []
@@ -60,6 +53,19 @@ def max_match_words(query: str, vocab: List[str]) -> List[str]:
                 matched.append(word)
                 positions.append([pos, pos + len(word)])
                 start = pos + 1
+    return matched, positions
+
+
+def max_match_words(query: str, vocab: List[str]) -> List[str]:
+    """返回 vocab 中在 query 里出现、且未被其他词在同一位置包含的词。
+
+    迁移自老系统 maximum_match_word（不含英文数字掩码简化版）：
+    先做最大匹配去重（同位置被更长词包含的词剔除），再对剩余词按出现顺序去重。
+    """
+    if not vocab or not query:
+        return []
+
+    matched, positions = _match_with_positions(query, vocab)
 
     if not matched:
         return []

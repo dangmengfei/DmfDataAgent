@@ -154,7 +154,8 @@ def list_datasets() -> List[Dict[str, Any]]:
                 "note": d.get("note", ""),
                 "cases": len(d.get("cases", [])),
             })
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 单个坏文件不影响列表，但必须留痕
+            logger.warning("数据集文件 %s 解析失败，已跳过：%s", p.name, exc)
             continue
     return out
 

@@ -97,6 +97,35 @@ def _is_plain_file(zinfo: zipfile.ZipInfo) -> bool:
     return mode in (0, 0o100000)  # 0 = 未声明（如 DOS 打包）
 
 
+def _extract_members(
+    zf: zipfile.ZipFile,
+    members: list,
+    tmp: Path,
+    *,
+    max_file_bytes: int,
+    max_bytes: int,
+) -> None:
+    """逐成员解压：加密 / 非普通文件 / 单文件与总大小上限，写盘到 tmp。"""
+    written_total = 0
+    for zinfo in members:
+        if zinfo.flag_bits & 0x1:
+            raise ArchiveError(f"包内含加密文件，已拒绝：{zinfo.filename}")
+        if not _is_plain_file(zinfo):
+            raise ArchiveError(f"包内含非普通文件（如符号链接），已拒绝：{zinfo.filename}")
+
+        target = _safe_member_path(tmp, zinfo.filename)
+        data = zf.read(zinfo)
+        if max_file_bytes > 0 and len(data) > max_file_bytes:
+            raise ArchiveError(
+                f"包内文件过大：{zinfo.filename}（{len(data)} 字节，上限 {max_file_bytes} 字节）"
+            )
+        written_total += len(data)
+        if max_bytes > 0 and written_total > max_bytes:
+            raise ArchiveError(f"解压后总大小超过上限 {max_bytes} 字节")
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
 def extract_skill_zip(
     raw: bytes,
     base: Path,
@@ -140,25 +169,7 @@ def extract_skill_zip(
             if max_bytes > 0 and declared_total > max_bytes:
                 raise ArchiveError(f"解压后总大小 {declared_total} 字节超过上限 {max_bytes} 字节")
 
-            written_total = 0
-            for zinfo in members:
-                if zinfo.flag_bits & 0x1:
-                    raise ArchiveError(f"包内含加密文件，已拒绝：{zinfo.filename}")
-                if not _is_plain_file(zinfo):
-                    raise ArchiveError(f"包内含非普通文件（如符号链接），已拒绝：{zinfo.filename}")
-
-                target = _safe_member_path(tmp, zinfo.filename)
-                data = zf.read(zinfo)
-                if max_file_bytes > 0 and len(data) > max_file_bytes:
-                    raise ArchiveError(
-                        f"包内文件过大：{zinfo.filename}（{len(data)} 字节，上限 {max_file_bytes} 字节）"
-                    )
-                written_total += len(data)
-                if max_bytes > 0 and written_total > max_bytes:
-                    raise ArchiveError(f"解压后总大小超过上限 {max_bytes} 字节")
-
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
+            _extract_members(zf, members, tmp, max_file_bytes=max_file_bytes, max_bytes=max_bytes)
     except ArchiveError:
         shutil.rmtree(tmp, ignore_errors=True)
         raise

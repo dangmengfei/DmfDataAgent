@@ -51,6 +51,16 @@ _FRONTMATTER_RE = re.compile(r"\A\s*---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n?(.*)\
 _PLACEHOLDER_RE = re.compile(r"\$\{([^}]+)\}")
 
 
+class _SkippedStep:
+    """可选步骤失败被跳过时占位的哨兵：引用它的占位符按「解析失败」处理。"""
+
+    def __repr__(self) -> str:
+        return "<skipped step>"
+
+
+SKIPPED_STEP: Any = _SkippedStep()
+
+
 class SkillParseError(ValueError):
     """Skill 包解析/校验失败（原因面向使用者，中文）。"""
 
@@ -75,9 +85,16 @@ class SkillInput:
 class SkillStep:
     tool: str
     arguments: Dict[str, Any] = field(default_factory=dict)
+    # 可选步骤（2026-11 P3）：失败时**跳过**并继续后续步骤（记 trace error），不中止整包。
+    # 典型用途：知识库召回（RAG 未配置时不应阻断纯计算分析）、辅助渲染脚本。
+    optional: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"tool": self.tool, "arguments": self.arguments}
+        return {
+            "tool": self.tool,
+            "arguments": self.arguments,
+            "optional": self.optional,
+        }
 
 
 @dataclass
@@ -148,7 +165,11 @@ class SkillPackage:
                 if isinstance(item, dict) and item.get("tool"):
                     args = item.get("arguments")
                     out.append(
-                        SkillStep(tool=str(item["tool"]), arguments=args if isinstance(args, dict) else {})
+                        SkillStep(
+                            tool=str(item["tool"]),
+                            arguments=args if isinstance(args, dict) else {},
+                            optional=bool(item.get("optional")),
+                        )
                     )
             return out
 
@@ -195,6 +216,45 @@ def _as_trigger_list(value: Any) -> List[str]:
     return [str(v).strip() for v in items if str(v).strip()]
 
 
+def _parse_steps(raw: Optional[list]) -> List[SkillStep]:
+    """解析 steps：每项必须有 tool，arguments 须为对象。"""
+    steps: List[SkillStep] = []
+    for idx, item in enumerate(raw or []):
+        if not isinstance(item, dict) or not item.get("tool"):
+            raise SkillParseError(f"第 {idx + 1} 个 step 缺少 `tool` 字段")
+        args = item.get("arguments")
+        if args is not None and not isinstance(args, dict):
+            raise SkillParseError(f"第 {idx + 1} 个 step 的 `arguments` 需为对象")
+        steps.append(
+            SkillStep(
+                tool=str(item["tool"]).strip(),
+                arguments=args or {},
+                optional=bool(item.get("optional")),
+            )
+        )
+    return steps
+
+
+def _parse_inputs(raw: Optional[list]) -> List[SkillInput]:
+    """解析 inputs：字符串简写或完整对象（name/description/required/default）。"""
+    inputs: List[SkillInput] = []
+    for idx, item in enumerate(raw or []):
+        if isinstance(item, str):
+            inputs.append(SkillInput(name=item.strip()))
+        elif isinstance(item, dict) and item.get("name"):
+            inputs.append(
+                SkillInput(
+                    name=str(item["name"]).strip(),
+                    description=str(item.get("description") or ""),
+                    required=bool(item.get("required")),
+                    default=item.get("default"),
+                )
+            )
+        else:
+            raise SkillParseError(f"第 {idx + 1} 个 input 缺少 `name` 字段")
+    return inputs
+
+
 def parse_skill_package(text: str, filename: str = "") -> SkillPackage:
     """解析 SKILL.md 文本为 `SkillPackage`；不合法时抛 `SkillParseError`（中文原因）。"""
     if text is None:
@@ -228,33 +288,12 @@ def parse_skill_package(text: str, filename: str = "") -> SkillPackage:
     if raw_steps is not None and not isinstance(raw_steps, list):
         raise SkillParseError("`steps` 需为列表")
 
-    steps: List[SkillStep] = []
-    for idx, item in enumerate(raw_steps or []):
-        if not isinstance(item, dict) or not item.get("tool"):
-            raise SkillParseError(f"第 {idx + 1} 个 step 缺少 `tool` 字段")
-        args = item.get("arguments")
-        if args is not None and not isinstance(args, dict):
-            raise SkillParseError(f"第 {idx + 1} 个 step 的 `arguments` 需为对象")
-        steps.append(SkillStep(tool=str(item["tool"]).strip(), arguments=args or {}))
+    steps = _parse_steps(raw_steps)
 
-    inputs: List[SkillInput] = []
     raw_inputs = meta.get("inputs")
     if raw_inputs is not None and not isinstance(raw_inputs, list):
         raise SkillParseError("`inputs` 需为列表")
-    for idx, item in enumerate(raw_inputs or []):
-        if isinstance(item, str):
-            inputs.append(SkillInput(name=item.strip()))
-        elif isinstance(item, dict) and item.get("name"):
-            inputs.append(
-                SkillInput(
-                    name=str(item["name"]).strip(),
-                    description=str(item.get("description") or ""),
-                    required=bool(item.get("required")),
-                    default=item.get("default"),
-                )
-            )
-        else:
-            raise SkillParseError(f"第 {idx + 1} 个 input 缺少 `name` 字段")
+    inputs = _parse_inputs(raw_inputs)
 
     declared_tools = _as_str_list(meta.get("tools"))
     tools = declared_tools or [s.tool for s in steps]
@@ -362,6 +401,8 @@ def _resolve_expr(
         if idx >= len(step_results):
             return None, False
         cur = step_results[idx]
+        if cur is SKIPPED_STEP:
+            return None, False
         rest = parts[2:]
         if rest and rest[0] == "result":
             rest = rest[1:]

@@ -381,24 +381,8 @@ def _caliber_watermark_text(
     return wm
 
 
-def build_caliber(
-    manifest: Any,
-    metric_names: List[str],
-    dimension_names: List[str],
-    model_names: List[str],
-    data_as_of: Optional[str] = None,
-    query: Optional[Any] = None,
-    row_scopes: Optional[Dict[str, Set[str]]] = None,
-) -> Dict[str, Any]:
-    """构造**口径说明**：指标公式 + 维度 + 数据源 + 时间窗 + 过滤 + 同环比 + 版本号。
-
-    供 ``SemanticQueryResult.caliber`` 透传到前端、审计与答复（FR12 / PRD 5.5），
-    回答"这次结果到底按什么口径算出来的"。``query`` 缺省时只产出指标 / 维度 / 模型
-    三块（兼容只按名称构造的调用方）。
-
-    ``query`` 传 ``MetricQuery``：本模块只**读**它、不改，故用 ``Any`` 以免与
-    ``semantic/query.py`` 形成类型耦合。
-    """
+def _build_metrics_info(manifest: Any, metric_names: List[str]) -> List[Dict[str, Any]]:
+    """逐指标构造口径信息（公式 / 类型 / 单位 / 描述），未命中标注 unknown。"""
     metrics_info: List[Dict[str, Any]] = []
     metric_by_name = {m.name: m for m in (getattr(manifest, "metrics", None) or [])}
     for name in metric_names or []:
@@ -437,6 +421,28 @@ def build_caliber(
                 "description": m.description or "",
             }
         )
+    return metrics_info
+
+
+def build_caliber(
+    manifest: Any,
+    metric_names: List[str],
+    dimension_names: List[str],
+    model_names: List[str],
+    data_as_of: Optional[str] = None,
+    query: Optional[Any] = None,
+    row_scopes: Optional[Dict[str, Set[str]]] = None,
+) -> Dict[str, Any]:
+    """构造**口径说明**：指标公式 + 维度 + 数据源 + 时间窗 + 过滤 + 同环比 + 版本号。
+
+    供 ``SemanticQueryResult.caliber`` 透传到前端、审计与答复（FR12 / PRD 5.5），
+    回答"这次结果到底按什么口径算出来的"。``query`` 缺省时只产出指标 / 维度 / 模型
+    三块（兼容只按名称构造的调用方）。
+
+    ``query`` 传 ``MetricQuery``：本模块只**读**它、不改，故用 ``Any`` 以免与
+    ``semantic/query.py`` 形成类型耦合。
+    """
+    metrics_info = _build_metrics_info(manifest, metric_names)
     dims = [str(d) for d in (dimension_names or [])]
     models = [str(x) for x in (model_names or [])]
 
@@ -538,6 +544,33 @@ def build_caliber(
     return payload
 
 
+def _caliber_tail_lines(caliber: Dict[str, Any]) -> List[str]:
+    """口径条目尾部：排序 TopN / 行权限 / 数据源 / 数据截至 / 版本。"""
+    lines: List[str] = []
+    rank = caliber.get("ranking") or {}
+    rank_parts: List[str] = []
+    if rank.get("order_by"):
+        rank_parts.append(f"排序={rank['order_by']}")
+    if rank.get("limit"):
+        rank_parts.append(f"取前 {rank['limit']} 条")
+    if rank.get("rank_scope") == "group":
+        rank_parts.append("按时间列组内排名")
+    if rank_parts:
+        lines.append("排序/TopN：" + "，".join(rank_parts))
+    row_perm = caliber.get("row_permission") or {}
+    if row_perm:
+        lines.append(
+            "行权限范围：" + "；".join(f"{k}∈{'、'.join(v)}" for k, v in row_perm.items())
+        )
+    if caliber.get("models"):
+        lines.append("数据源：" + "、".join(str(x) for x in caliber["models"]))
+    if caliber.get("data_as_of"):
+        lines.append(f"数据截至：{caliber['data_as_of']}")
+    if caliber.get("version"):
+        lines.append(f"口径版本：{caliber['version']}")
+    return lines
+
+
 def caliber_lines(caliber: Dict[str, Any]) -> List[str]:
     """口径说明的确定性条目（标签 -> 值），答复附注与前端展示共用同一口径。"""
     if not caliber:
@@ -565,27 +598,7 @@ def caliber_lines(caliber: Dict[str, Any]) -> List[str]:
         lines.append("指标阈值：" + "；".join(str(x) for x in caliber["metric_filters"]))
     if caliber.get("post_processing"):
         lines.append("二次分析：" + "、".join(str(x) for x in caliber["post_processing"]))
-    rank = caliber.get("ranking") or {}
-    rank_parts: List[str] = []
-    if rank.get("order_by"):
-        rank_parts.append(f"排序={rank['order_by']}")
-    if rank.get("limit"):
-        rank_parts.append(f"取前 {rank['limit']} 条")
-    if rank.get("rank_scope") == "group":
-        rank_parts.append("按时间列组内排名")
-    if rank_parts:
-        lines.append("排序/TopN：" + "，".join(rank_parts))
-    row_perm = caliber.get("row_permission") or {}
-    if row_perm:
-        lines.append(
-            "行权限范围：" + "；".join(f"{k}∈{'、'.join(v)}" for k, v in row_perm.items())
-        )
-    if caliber.get("models"):
-        lines.append("数据源：" + "、".join(str(x) for x in caliber["models"]))
-    if caliber.get("data_as_of"):
-        lines.append(f"数据截至：{caliber['data_as_of']}")
-    if caliber.get("version"):
-        lines.append(f"口径版本：{caliber['version']}")
+    lines.extend(_caliber_tail_lines(caliber))
     return lines
 
 
